@@ -694,13 +694,39 @@ fn parse_memory_bytes(mem: &str) -> u64 {
     }
 }
 
+/// Translates a host file or directory path into its corresponding path inside the
+/// `nsjail-dev` Docker container where the host project workspace is bind-mounted at `/workspace`.
+pub fn resolve_shim_container_path(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    if path.starts_with("/workspace") {
+        return path.to_string();
+    }
+    let clean = path.strip_prefix("./").unwrap_or(path);
+    if !clean.starts_with('/') {
+        format!("/workspace/{}", clean)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        if let Some(cwd_str) = cwd.to_str() {
+            if let Some(rel) = clean.strip_prefix(cwd_str) {
+                let rel_clean = rel.strip_prefix('/').unwrap_or(rel);
+                return format!("/workspace/{}", rel_clean);
+            }
+        }
+        path.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
 pub struct NsjailSandbox {
     pub nsjail_bin: String,
     pub rootfs_path: String,
     pub memory_limit_bytes: u64,
     pub pids_limit: u64,
     pub enable_cgroups: bool,
-    pub uid_pool_size: u32, 
+    pub uid_pool_size: u32,
+    pub seccomp_policy: String,
     next_slot_id: AtomicU32,
 }
 
@@ -728,14 +754,28 @@ impl NsjailSandbox {
             uid_pool_size,
             config.worker_count
         );
+        
+
+        let is_shim = config.nsjail_bin.contains("nsjail_docker_shim.sh");
+        let rootfs_path = if is_shim {
+            resolve_shim_container_path(&config.nsjail_rootfs)
+        } else {
+            config.nsjail_rootfs.clone()
+        };
+        let seccomp_policy = if is_shim {
+            resolve_shim_container_path(&config.nsjail_seccomp_policy)
+        } else {
+            config.nsjail_seccomp_policy.clone()
+        };
 
         Self {
             nsjail_bin: config.nsjail_bin.clone(),
-            rootfs_path: config.nsjail_rootfs.clone(),
+            rootfs_path,
             memory_limit_bytes: parse_memory_bytes(&config.docker_memory),
             pids_limit: config.docker_pids_limit,
             enable_cgroups: config.nsjail_enable_cgroups,
             uid_pool_size,
+            seccomp_policy,
             next_slot_id: AtomicU32::new(0),
         }
     }
@@ -787,6 +827,16 @@ impl Sandbox for NsjailSandbox {
             .arg("-E").arg("MKL_NUM_THREADS=1")
             .arg("-E").arg("NUMEXPR_NUM_THREADS=1")
             .arg("-E").arg("VECLIB_MAXIMUM_THREADS=1"); 
+
+        if !self.seccomp_policy.is_empty() {
+            cmd.arg("--seccomp_policy").arg(&self.seccomp_policy);
+        } 
+
+        // passing the policy as an argument . To disable problematic syscalls (like ptrace). I dont know much about that but the rough idea is that 
+        // using ptrace one process (tracer) can trace another process (tracee) and modify the execution of that process (code injection , code reading) 
+        // It was involved in major container escape and local privelage escalation bugs.
+
+
 
         // a issue with the previous code here was that , since we were mounting the filesystem as rw any changes to the rootfs would be reflected to the .rootfs dir on the host (since we mount this dir inside the docker container which runs the nsjail binary) 
         // because of that the file system was commmon and easily readable / writable to other clients too. 

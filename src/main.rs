@@ -102,6 +102,12 @@ fn main() -> std::io::Result<()> {
                 }
             }
             "--nsjail-cgroups" => config.nsjail_enable_cgroups = true,
+            "--seccomp-policy" | "--nsjail-seccomp-policy" => {
+                if i + 1 < args.len() {
+                    config.nsjail_seccomp_policy = args[i + 1].clone();
+                    i += 1;
+                }
+            }
             "--async" => config.enable_async_server = true,
             "--sync" => config.enable_async_server = false,
             "--workers" | "-w" => {
@@ -186,6 +192,7 @@ fn main() -> std::io::Result<()> {
                 println!("  DISTJOB_ROOTFS           e.g. DISTJOB_ROOTFS=./rootfs");
                 println!("  DISTJOB_NSJAIL_BIN       e.g. DISTJOB_NSJAIL_BIN=/usr/local/bin/nsjail");
                 println!("  DISTJOB_NSJAIL_CGROUPS   e.g. DISTJOB_NSJAIL_CGROUPS=1");
+                println!("  DISTJOB_NSJAIL_SECCOMP_POLICY e.g. DISTJOB_NSJAIL_SECCOMP_POLICY=./policies/sandbox.policy");
                 println!("  DISTJOB_BIND_ADDR        e.g. DISTJOB_BIND_ADDR=127.0.0.1:7000");
                 println!("  DISTJOB_TTL_SECS         e.g. DISTJOB_TTL_SECS=600");
                 return Ok(());
@@ -227,9 +234,8 @@ fn main() -> std::io::Result<()> {
         let shim_path = "./scripts/nsjail_docker_shim.sh";
         if std::path::Path::new(shim_path).exists() {
             config.nsjail_bin = shim_path.to_string();
-            if config.nsjail_rootfs == "./rootfs" {
-                config.nsjail_rootfs = "/workspace/rootfs".to_string();
-            }
+            config.nsjail_rootfs = distributed_jobv2::sandbox::resolve_shim_container_path(&config.nsjail_rootfs);
+            config.nsjail_seccomp_policy = distributed_jobv2::sandbox::resolve_shim_container_path(&config.nsjail_seccomp_policy);
         }
     }
 
@@ -296,6 +302,14 @@ fn main() -> std::io::Result<()> {
         println!("  Nsjail Cgroups:      {}", if config.nsjail_enable_cgroups { "Enabled" } else { "Disabled" });
         let uid_pool = (config.worker_count * 4).max(16);
         println!("  Nsjail UID Pool:     {} slots (UIDs 1000..{})", uid_pool, 1000 + uid_pool - 1);
+        println!(
+            "  Seccomp Policy:      {}",
+            if config.nsjail_seccomp_policy.is_empty() {
+                "None (Disabled)".to_string()
+            } else {
+                format!("{} (Kafel)", config.nsjail_seccomp_policy)
+            }
+        );
     } else {
         println!("  Prewarmed Pool:      {} (enabled: {})", config.prewarmed_pool_size, config.enable_prewarmed_pool);
     }

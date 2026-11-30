@@ -1,4 +1,4 @@
-# AegisExec (distributed_jobv2)
+# Sandboxed Job Execution Broker (v2)
 
 [![Rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -7,7 +7,7 @@
 
 A high-performance, asynchronous, multi-tenant sandboxed code execution broker built from scratch in Rust.
 
-Clients connect over TCP to submit untrusted scripts (such as Python or Shell). AegisExec decouples sub-millisecond network ingestion from execution workers using a custom $O(1)$ fair scheduler, authenticates tenants through an L1/L2 Redis caching hierarchy, and dispatches jobs into hardened execution sandboxes delivering **sub-2ms execution latencies** via native Linux kernel namespaces or **sub-20ms container dispatches** via pre-warmed Docker standby pools.
+Clients connect over TCP to submit untrusted scripts (such as Python or Shell). The broker decouples sub-millisecond network ingestion from execution workers using a custom $O(1)$ fair scheduler, authenticates tenants through an L1/L2 Redis caching hierarchy, and dispatches jobs into hardened execution sandboxes delivering **sub-2ms execution latencies** via native Linux kernel namespaces or **sub-20ms container dispatches** via pre-warmed Docker standby pools.
 
 ---
 
@@ -310,8 +310,11 @@ docker build -t distjob-python:latest .
 ### 6.2 Run Automated Test Suite
 ```bash
 cargo test
-# All 29 unit and integration tests run and pass cleanly
+# All 32 unit and integration tests run and pass cleanly
 ```
+
+### 6.3 Security Hardening & Syscall Filtering
+See [SECURITY.md](SECURITY.md) for a comprehensive breakdown of our multi-layered defense architecture, including immutable filesystems, in-memory `tmpfs` RAM scratchpads, dynamic UID partitioning, and Seccomp-BPF syscall filters.
 
 ### 6.3 Setting Up & Running with Nsjail Sandbox
 ```bash

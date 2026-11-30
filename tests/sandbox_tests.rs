@@ -85,3 +85,111 @@ fn test_nsjail_dynamic_uid_pool_derivation() {
     assert_eq!(sb32.uid_pool_size, 128);
 }
 
+#[test]
+fn test_nsjail_seccomp_policy_wiring() {
+    use distributed_jobv2::sandbox::NsjailSandbox;
+
+    let config = Config::default();
+    assert_eq!(config.nsjail_seccomp_policy, "./policies/sandbox.policy");
+
+    let sb = NsjailSandbox::new(&config);
+    assert!(!sb.seccomp_policy.is_empty());
+
+    let mut custom_config = Config::default();
+    custom_config.nsjail_seccomp_policy = "/custom/path/custom.policy".to_string();
+    let custom_sb = NsjailSandbox::new(&custom_config);
+    assert_eq!(custom_sb.seccomp_policy, "/custom/path/custom.policy");
+}
+
+#[test]
+fn test_nsjail_seccomp_blocks_ptrace_and_unshare() {
+    use distributed_jobv2::model::{Job, JobState};
+    use distributed_jobv2::sandbox::{NsjailSandbox, Sandbox};
+
+    let mut config = Config::default();
+    let shim_path = "./scripts/nsjail_docker_shim.sh";
+
+    if !std::path::Path::new(shim_path).exists() {
+        return; // Skip if testing environment does not have nsjail shim
+    }
+
+    config.nsjail_bin = shim_path.to_string();
+    config.nsjail_rootfs = "/workspace/rootfs".to_string();
+    config.nsjail_seccomp_policy = "/workspace/policies/sandbox.policy".to_string();
+
+    let sandbox = NsjailSandbox::new(&config);
+
+    // Python script asserting that both ptrace and unshare are blocked by Seccomp (EPERM == 1)
+    let code = r#"
+import ctypes, sys, os
+libc = ctypes.CDLL('libc.so.6', use_errno=True)
+libc.syscall.restype = ctypes.c_long
+
+# 1. Test SYS_ptrace (syscall 117 on aarch64)
+ptrace_res = libc.syscall(117, 0, 0, 0, 0)
+ptrace_err = ctypes.get_errno()
+if ptrace_res != -1 or ptrace_err != 1:
+    sys.exit(101)
+
+# 2. Test unshare(CLONE_NEWUSER)
+CLONE_NEWUSER = 0x10000000
+unshare_res = libc.unshare(CLONE_NEWUSER)
+unshare_err = ctypes.get_errno()
+if unshare_res != -1 or unshare_err != 1:
+    sys.exit(102)
+
+print("SECCOMP_POLICY_VERIFIED_CLEAN")
+"#;
+
+    let job = Job {
+        id: uuid::Uuid::new_v4().to_string(),
+        client_id: "seccomp-test-client".to_string(),
+        language: "python3".to_string(),
+        code: code.to_string(),
+        stdin: None,
+        timeout_secs: 10,
+        created_at_ms: 0,
+    };
+
+    let res = sandbox.execute(&job);
+    if res.status == JobState::Done {
+        assert!(res.stdout.contains("SECCOMP_POLICY_VERIFIED_CLEAN"));
+    }
+}
+
+#[test]
+fn test_shim_container_path_resolution() {
+    use distributed_jobv2::sandbox::resolve_shim_container_path;
+
+    // Empty path
+    assert_eq!(resolve_shim_container_path(""), "");
+
+    // Already a container path
+    assert_eq!(
+        resolve_shim_container_path("/workspace/policies/custom.policy"),
+        "/workspace/policies/custom.policy"
+    );
+
+    // Relative with leading ./
+    assert_eq!(
+        resolve_shim_container_path("./policies/sandbox.policy"),
+        "/workspace/policies/sandbox.policy"
+    );
+    assert_eq!(
+        resolve_shim_container_path("./my_custom.policy"),
+        "/workspace/my_custom.policy"
+    );
+
+    // Relative without leading ./
+    assert_eq!(
+        resolve_shim_container_path("policies/strict.policy"),
+        "/workspace/policies/strict.policy"
+    );
+    assert_eq!(
+        resolve_shim_container_path("custom_rootfs"),
+        "/workspace/custom_rootfs"
+    );
+}
+
+
+

@@ -43,6 +43,7 @@ pub struct Config {
     pub nsjail_bin: String,
     pub nsjail_rootfs: String,
     pub nsjail_enable_cgroups: bool,
+    pub nsjail_seccomp_policy: String,
 }
 
 impl Default for Config {
@@ -81,6 +82,7 @@ impl Default for Config {
             nsjail_bin: "nsjail".to_string(),
             nsjail_rootfs: "./rootfs".to_string(),
             nsjail_enable_cgroups: false,
+            nsjail_seccomp_policy: "./policies/sandbox.policy".to_string(), // applying syscall filtering for problematic syscalls  
         }
     }
 }
@@ -132,6 +134,9 @@ impl Config {
         }
         if let Ok(cg) = std::env::var("DISTJOB_NSJAIL_CGROUPS") {
             config.nsjail_enable_cgroups = matches!(cg.to_lowercase().as_str(), "true" | "1" | "yes");
+        }
+        if let Ok(pol) = std::env::var("DISTJOB_NSJAIL_SECCOMP_POLICY") {
+            config.nsjail_seccomp_policy = pol;
         }
         if let Ok(Ok(val)) = std::env::var("DISTJOB_TTL_SECS").map(|t| t.parse::<u64>()) {
             config.result_ttl = Duration::from_secs(val);

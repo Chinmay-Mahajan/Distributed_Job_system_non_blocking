@@ -1,4 +1,4 @@
-# AegisExec (distributed_jobv2) — Architectural Blueprint & Technical Specification
+# Sandboxed Job Execution Broker (v2) — Architectural Blueprint & Technical Specification
 
 ---
 
