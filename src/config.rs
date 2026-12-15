@@ -6,6 +6,8 @@ pub enum SandboxType {
     Docker,
     /// Fast lightweight Linux namespaces sandbox via nsjail
     Nsjail,
+    /// Pre-warmed Python Zygote forking sandbox with per-child namespaces, rlimits & Seccomp-BPF
+    Zygote,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +125,7 @@ impl Config {
             match s_type.to_lowercase().as_str() {
                 "docker" => config.sandbox_type = SandboxType::Docker,
                 "nsjail" => config.sandbox_type = SandboxType::Nsjail,
+                "zygote" => config.sandbox_type = SandboxType::Zygote,
                 _ => {}
             }
         }

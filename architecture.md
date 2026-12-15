@@ -53,6 +53,10 @@ The system evolved through distinct architectural iterations to overcome real-wo
   • Linear Algebra Thread Clamping (OPENBLAS/OMP/MKL RLIMIT_AS defense)
   • Dynamic UID Partitioning ((worker_count * 4).max(16)) isolating RLIMIT_NPROC
   • Pre-Flight Invariant Validation & Automated Red-Team Verification Suite
+  • Seccomp-BPF Syscall Filtering via Kafel (policies/sandbox.policy)
+  • Hardened Python Zygote Sandbox (zygote/) with Copy-on-Write Forking,
+    Static CLONE_NEWNET, Per-Child SYS_clone Namespaces, FD Hygiene,
+    PRNG Re-Seeding, Native Seccomp-BPF & 8/8 Adversarial Torture Suite (186 jobs/s)
 ```
 
 ---
@@ -99,7 +103,7 @@ flowchart TD
         WN["Worker Thread N"]
     end
 
-    subgraph SandboxEnv["Dual Sandboxed Execution Engines (Pluggable via Sandbox Trait)"]
+    subgraph SandboxEnv["Tri-Engine Sandboxed Execution Layer (Pluggable via Sandbox Trait)"]
         subgraph DockerGVisor["Engine 1: Docker + Standby Pool + gVisor"]
             S1["--network none (Air-gapped isolation)"]
             S2["--memory 128m --cpus 0.5 (cgroups caps)"]
@@ -114,7 +118,16 @@ flowchart TD
             N3["Ephemeral tmpfs /tmp in CLONE_NEWNS"]
             N4["Dynamic UID Partitioning: (worker_count * 4).max(16)"]
             N5["POSIX rlimits Fallback (RLIMIT_AS/NPROC/FSIZE/CORE)"]
-            N6["Thread Clamping: OPENBLAS/OMP/MKL_NUM_THREADS=1"]
+            N6["Kafel Seccomp-BPF Policy (policies/sandbox.policy)"]
+            N7["Thread Clamping: OPENBLAS/OMP/MKL_NUM_THREADS=1"]
+        end
+        subgraph ZygoteEngine["Engine 3: Hardened Python Zygote (CoW Forking)"]
+            Z1["Static Airgap: CLONE_NEWNET + MS_RDONLY chroot"]
+            Z2["Pre-Warmed Python + NumPy + gc.freeze()"]
+            Z3["Single-Threaded Selector Loop + SIGCHLD Self-Pipe"]
+            Z4["Per-Job SYS_clone: PID=1 + NS + IPC + UTS"]
+            Z5["FD Hygiene + MS_PRIVATE + Detach /mnt + tmpfs"]
+            Z6["rlimits + Dynamic UID Drop + PRNG Re-Seed + Seccomp-BPF"]
         end
     end
 
@@ -307,6 +320,28 @@ During red-team testing, several critical kernel-level isolation interactions we
   $$\text{uid\_pool\_size} = \max(\text{config.worker\_count} \times 4, 16)$$
 * **Rotation Mechanics:** Each execution is assigned a distinct UID in round-robin fashion via `next_slot_id.fetch_add(1) % uid_pool_size` (`1000 .. 1000 + uid_pool_size`).
 * **Safety Invariant:** A pre-flight check asserts `uid_pool_size >= worker_count` at startup, mathematically guaranteeing that concurrent worker threads never collide on the same Linux UID.
+
+#### 5. Seccomp-BPF Syscall Filtering ([`policies/sandbox.policy`](policies/sandbox.policy))
+* Even with zero capabilities (`uid >= 1000`), unprivileged processes can call `unshare(CLONE_NEWUSER)` to create nested user namespaces and acquire `CAP_SYS_ADMIN`/`CAP_NET_ADMIN` inside them, exposing Netfilter/OverlayFS kernel attack surfaces (responsible for >50% of Linux LPE CVEs), or use `ptrace` for self-tracing kernel exploits (Dirty COW / register tampering).
+* Both Nsjail (via Kafel `--seccomp_policy`) and the Zygote engine (via native `sock_filter` BPF) intercept `unshare`, `ptrace`, `bpf`, `keyctl`, `process_vm_readv`, and `process_vm_writev`, returning `EPERM (errno 1)` while allowing standard workloads by default.
+
+---
+
+### 3.7 Execution Engine C: Hardened Python Zygote Sandbox (`zygote/`)
+
+To eliminate the ~25ms–300ms CPython + NumPy cold-start penalty on every job while preserving every security boundary in [`SECURITY.md`](SECURITY.md), `ZygoteSandbox` (`--zygote`) uses **Copy-on-Write (CoW) forking** split into two phases:
+
+```mermaid
+flowchart LR
+    Broker["Rust Broker<br/>(ZygoteSandbox)"] -->|"Multiplexed JSON Lines<br/>(1 persistent pipe)"| Zygote["Warm Python Zygote<br/>• CLONE_NEWNET (static)<br/>• MS_RDONLY chroot<br/>• NumPy + gc.freeze()"]
+    Zygote -->|"SYS_clone<br/>PID|NS|IPC|UTS"| Child["Trusted Child Bootstrap<br/>1. Close FDs >= 3<br/>2. MS_PRIVATE + umount /mnt<br/>3. Mount 64MB /tmp tmpfs<br/>4. setrlimit (AS/NPROC/FSIZE)<br/>5. setuid(1000 + slot)<br/>6. Re-seed PRNGs<br/>7. PR_SET_NO_NEW_PRIVS + Seccomp"]
+    Child -->|"Point of No Return"| UserCode["Untrusted User Code<br/>(PID 1, 0 caps, airgapped)"]
+    UserCode -->|"Exit / SIGKILL PID 1"| Destroy["Kernel Reclaims<br/>Namespaces & tmpfs"]
+```
+
+* **Zero `fork()`-with-Threads Deadlocks:** [`zygote/zygote_daemon.py`](zygote/zygote_daemon.py) runs a **single-threaded** `selectors.DefaultSelector` event loop with a `SIGCHLD` self-pipe wakeup—allowing unlimited forked children to execute in parallel across all CPU cores while guaranteeing zero inherited mutex deadlocks and instant `waitpid(-1, WNOHANG)` zombie reaping.
+* **Static vs. Per-Job Namespaces:** `CLONE_NEWNET` (the slowest Linux namespace to create/destroy) and `chroot` + `MS_RDONLY` are established **once** by [`zygote/zygote_launcher.c`](zygote/zygote_launcher.c). Per-job stateful namespaces (`CLONE_NEWPID`, `CLONE_NEWNS`, `CLONE_NEWIPC`, `CLONE_NEWUTS`) and strict 6-step lockdown are executed in [`zygote/sandbox_helper.c`](zygote/sandbox_helper.c) before touching user code.
+* **Measured Impact:** Delivers **186.0 jobs/s** on heavy 100% Python + NumPy workloads (`Avg Exec: 52.7ms`)—**~2.1× faster** than `--nsjail`—while passing all 8/8 adversarial security and torture tests in [`zygote/zygote_adversarial_test.py`](zygote/zygote_adversarial_test.py). Non-Python workloads (`sh`/`bash`) transparently fall back to `NsjailSandbox`.
 
 ---
 

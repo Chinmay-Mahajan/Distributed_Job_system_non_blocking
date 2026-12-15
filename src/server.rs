@@ -36,6 +36,7 @@ impl BrokerServer {
         let sandbox: Arc<dyn Sandbox> = match config.sandbox_type {
             SandboxType::Docker => Arc::new(DockerSandbox::new(&config)),
             SandboxType::Nsjail => Arc::new(crate::sandbox::NsjailSandbox::new(&config)),
+            SandboxType::Zygote => Arc::new(crate::sandbox::ZygoteSandbox::new(&config)),
         };
 
         let scheduler = Arc::new(TwoLevelScheduler::from_config(&config));

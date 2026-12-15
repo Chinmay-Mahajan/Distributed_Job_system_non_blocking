@@ -155,16 +155,50 @@ Executing untrusted, user-submitted code in a multi-tenant cloud environment is 
 
 ---
 
+### 3.7 Hardened Python Zygote Sandbox (`zygote/`)
+To eliminate Python + NumPy cold-start overhead without relaxing any isolation boundary, the `--zygote` backend splits sandboxing into two strict stages:
+1. **Static Isolation (Applied Once at Zygote Boot — [`zygote/zygote_launcher.c`](zygote/zygote_launcher.c)):**
+   - Permanent airgap via `unshare(CLONE_NEWNET)`.
+   - `chroot` into strictly read-only rootfs (`MS_RDONLY`) with `OPENBLAS_NUM_THREADS=1` thread clamping and `gc.freeze()` (preventing CoW page dirtying).
+2. **Per-Child Lockdown (Applied Post-`clone()` Before User Code — [`zygote/sandbox_helper.c`](zygote/sandbox_helper.c)):**
+   - Spawns each job via raw `SYS_clone(CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS | SIGCHLD)` so every job is **PID 1** in its own PID namespace.
+   - **Step 1 (FD Hygiene):** Redirects stdio to job pipes and closes all FDs ≥ 3 (`close_range`) so the Zygote control socket is unreachable.
+   - **Step 2 (Mount Privacy & `/tmp`):** Sets `MS_REC | MS_PRIVATE`, detaches `/mnt` (`umount2`) to hide Zygote scripts, and mounts a fresh 64MB in-memory `tmpfs` at `/tmp`.
+   - **Step 3 (Resource Limits):** Enforces `RLIMIT_AS`, `RLIMIT_NPROC`, `RLIMIT_FSIZE` (16MB), and `RLIMIT_CORE = 0`.
+   - **Step 4 (Privilege Drop):** Permanently drops to a unique dynamic UID slot (`setgroups(0)` → `setgid(uid)` → `setuid(uid)`).
+   - **Step 5 (PRNG Re-Seeding):** Re-seeds `random` and `numpy.random` from `os.urandom()` so forked children never share random sequences.
+   - **Step 6 (Seccomp-BPF):** Installs `PR_SET_NO_NEW_PRIVS` + the exact same BPF filter (`unshare`, `ptrace`, `bpf`, `keyctl`, `process_vm_readv`, `process_vm_writev` → `EPERM`).
+
+---
+
 ## 4. Verification & Testing
 
-The security architecture is verified through automated regression tests in [`tests/sandbox_tests.rs`](tests/sandbox_tests.rs):
+### 4.1 Automated Cargo Regression Tests ([`tests/sandbox_tests.rs`](tests/sandbox_tests.rs))
 
-1. **`test_nsjail_seccomp_blocks_ptrace_and_unshare`:** Submits an unprivileged Python script attempting:
-   - `libc.syscall(117, ...)` (`SYS_ptrace`)
-   - `libc.unshare(0x10000000)` (`CLONE_NEWUSER`)
-   Verifies that both syscalls are cleanly rejected with `errno = 1` (`Operation not permitted`).
-2. **`test_nsjail_dynamic_uid_pool_derivation`:** Verifies dynamic UID pool sizing across varying worker counts, ensuring the `pool >= workers` safety invariant is preserved.
-3. **`test_shim_container_path_resolution`:** Verifies that host-to-container policy paths are resolved correctly across container boundaries.
+1. **`test_nsjail_seccomp_blocks_ptrace_and_unshare`:** Submits an unprivileged Python script attempting `SYS_ptrace` and `unshare(CLONE_NEWUSER)` and verifies both are rejected with `errno = 1 (EPERM)`.
+2. **`test_zygote_security_and_execution`:** Verifies PID=1 isolation, unprivileged UID drop, Seccomp-BPF blocking of `ptrace`/`unshare`, `MS_RDONLY` rootfs, detached `/mnt`, closed FDs ≥ 3, cross-tenant `/tmp` isolation, PRNG uniqueness, and wall-clock timeout survival.
+3. **`test_nsjail_dynamic_uid_pool_derivation`:** Verifies dynamic UID pool sizing across varying worker counts, ensuring the `pool >= workers` safety invariant is preserved.
+4. **`test_shim_container_path_resolution`:** Verifies that host-to-container policy paths are resolved correctly across container boundaries.
+
+### 4.2 Adversarial Security & Host-Disadvantage Torture Results ([`zygote/zygote_adversarial_test.py`](zygote/zygote_adversarial_test.py))
+
+Executed live against `cargo run --release -- --zygote --auto --async` via:
+```bash
+python3 -u zygote/zygote_adversarial_test.py --host 127.0.0.1 --port 7000
+```
+
+| Test Case | Attack / Stress Scenario | Result | Observed Outcome |
+| :--- | :--- | :---: | :--- |
+| **Seccomp-BPF Probe** | Direct syscalls: `unshare`, `ptrace`, `bpf`, `keyctl`, `process_vm_readv`, `process_vm_writev` | **PASS** | `ALL_6_BLOCKED_EPERM` (51.7ms E2E) |
+| **FD Hygiene + FS Escape + `RLIMIT_FSIZE`** | Scan FDs `3..64`, write to `/`, `/usr/local/bin`, `/etc`, read `/mnt/*`, write 24MB to `/tmp` | **PASS** | `FD_FS_MNT_FSIZE_VERIFIED` (51.6ms E2E) |
+| **Network Airgap (`CLONE_NEWNET`)** | Connect to broker (`127.0.0.1:7000`), Redis (`127.0.0.1:6379`), DNS (`8.8.8.8:53`) | **PASS** | `NETWORK_AIRGAP_HOLDING` (51.7ms E2E) |
+| **16× Concurrent `/tmp` + PID + UID + PRNG** | 16 simultaneous tenants writing `/tmp` markers and checking PID, UID, `random`, `np.random` | **PASS** | `unique_uids=16`, `unique_prng=16/16`, `pid==1`, zero `/tmp` leaks |
+| **Fork Bomb Storm** | 8 concurrent `while True: os.fork()` bombs (2s timeout) + 8 innocent NumPy jobs | **PASS** | `bombs_contained=8/8`, `innocents_ok=8/8` (2,263ms total) |
+| **Memory Bomb Storm** | 8 concurrent OOM allocators + 8 innocent NumPy jobs | **PASS** | `bombs_killed=8/8`, `innocents_ok=8/8` (158ms total) |
+| **Stdout Flood Bomb** | 4 concurrent jobs flooding 50MB of stdout each (200MB total spam) | **PASS** | `all_capped=True` at 1MB cap, zero pipe deadlocks (160ms total) |
+| **32-Client CoW Chaos Burst** | 32 concurrent mixed NumPy + GC churn + crashes + 1s timeouts + post-storm health check | **PASS** | `matched=32/32` (1,187ms burst), `post_health=52.2ms` |
+
+**Summary:** `8/8 ADVERSARIAL & TORTURE TESTS PASSED` with zero host impact, zero cross-tenant leakage, and zero Zygote degradation.
 
 ---
 

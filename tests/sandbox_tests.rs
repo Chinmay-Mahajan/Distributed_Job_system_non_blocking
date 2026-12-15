@@ -191,5 +191,136 @@ fn test_shim_container_path_resolution() {
     );
 }
 
+#[test]
+fn test_zygote_security_and_execution() {
+    use distributed_jobv2::model::{Job, JobState};
+    use distributed_jobv2::sandbox::{Sandbox, ZygoteSandbox};
+
+    if !std::path::Path::new("./zygote/zygote_launcher").exists() {
+        return; // Skip if Zygote C binaries haven't been built
+    }
+
+    let mut config = Config::default();
+    config.nsjail_rootfs = "/workspace/rootfs".to_string();
+    let sandbox = ZygoteSandbox::new(&config);
+
+    // 1. Verify plain Python + NumPy + stdin
+    let job1 = Job {
+        id: uuid::Uuid::new_v4().to_string(),
+        client_id: "zygote-test".to_string(),
+        language: "python3".to_string(),
+        code: "import sys, numpy as np\nval = int(sys.stdin.read().strip())\nprint(int(np.ones(val).sum()))".to_string(),
+        stdin: Some("42\n".to_string()),
+        timeout_secs: 5,
+        created_at_ms: 0,
+    };
+    let res1 = sandbox.execute(&job1);
+    assert_eq!(res1.status, JobState::Done, "stderr: {}", res1.stderr);
+    assert_eq!(res1.stdout.trim(), "42");
+
+    // 2. Verify all security boundaries inside child:
+    //    CLONE_NEWPID (pid==1), UID drop (>=1000), Seccomp (ptrace & unshare -> EPERM),
+    //    MS_RDONLY rootfs, /mnt hidden, inherited FDs closed, /tmp writable.
+    let sec_code = r#"
+import os, ctypes, sys
+
+assert os.getpid() == 1, f"expected pid 1, got {os.getpid()}"
+assert os.getuid() >= 1000, f"expected unprivileged uid, got {os.getuid()}"
+
+# Seccomp: ptrace & unshare blocked with EPERM (1)
+libc = ctypes.CDLL('libc.so.6', use_errno=True)
+libc.syscall.restype = ctypes.c_long
+import platform
+nr_ptrace = 117 if platform.machine() == 'aarch64' else 101
+assert libc.syscall(nr_ptrace, 0, 0, 0, 0) == -1 and ctypes.get_errno() == 1, "ptrace not blocked!"
+assert libc.unshare(0x10000000) == -1 and ctypes.get_errno() == 1, "unshare not blocked!"
+
+# Rootfs must be strictly read-only
+try:
+    open('/should_fail_ro', 'w')
+    sys.exit(201)
+except OSError:
+    pass
+
+# /mnt (zygote scripts) must be detached/hidden
+assert not os.path.exists('/mnt/zygote_daemon.py'), "/mnt was not detached!"
+
+# Inherited FDs >= 3 must be closed
+for fd in (3, 4, 5):
+    try:
+        os.fstat(fd)
+        sys.exit(202)
+    except OSError:
+        pass
+
+# /tmp must be writable (ephemeral tmpfs)
+with open('/tmp/tenant_a_secret.txt', 'w') as f:
+    f.write('top_secret')
+
+print("ALL_SECURITY_CHECKS_PASSED")
+"#;
+    let job_sec = Job {
+        id: uuid::Uuid::new_v4().to_string(),
+        client_id: "zygote-sec".to_string(),
+        language: "python3".to_string(),
+        code: sec_code.to_string(),
+        stdin: None,
+        timeout_secs: 5,
+        created_at_ms: 0,
+    };
+    let res_sec = sandbox.execute(&job_sec);
+    assert_eq!(res_sec.status, JobState::Done, "stderr: {}", res_sec.stderr);
+    assert!(res_sec.stdout.contains("ALL_SECURITY_CHECKS_PASSED"));
+
+    // 3. Cross-tenant /tmp isolation & PRNG uniqueness
+    let job_iso = Job {
+        id: uuid::Uuid::new_v4().to_string(),
+        client_id: "zygote-iso".to_string(),
+        language: "python3".to_string(),
+        code: "import os, random\nassert not os.path.exists('/tmp/tenant_a_secret.txt')\nprint(random.random())".to_string(),
+        stdin: None,
+        timeout_secs: 5,
+        created_at_ms: 0,
+    };
+    let res_iso1 = sandbox.execute(&job_iso);
+    assert_eq!(res_iso1.status, JobState::Done, "stderr: {}", res_iso1.stderr);
+
+    let job_iso2 = Job {
+        id: uuid::Uuid::new_v4().to_string(),
+        ..job_iso
+    };
+    let res_iso2 = sandbox.execute(&job_iso2);
+    assert_eq!(res_iso2.status, JobState::Done);
+    assert_ne!(res_iso1.stdout.trim(), res_iso2.stdout.trim(), "PRNG was not re-seeded!");
+
+    // 4. Wall-clock timeout enforcement & Zygote survival
+    let job_timeout = Job {
+        id: uuid::Uuid::new_v4().to_string(),
+        client_id: "zygote-timeout".to_string(),
+        language: "python3".to_string(),
+        code: "while True: pass".to_string(),
+        stdin: None,
+        timeout_secs: 1,
+        created_at_ms: 0,
+    };
+    let res_to = sandbox.execute(&job_timeout);
+    assert_eq!(res_to.status, JobState::TimedOut);
+
+    // Subsequent job must still succeed cleanly
+    let job_after = Job {
+        id: uuid::Uuid::new_v4().to_string(),
+        client_id: "zygote-after".to_string(),
+        language: "python3".to_string(),
+        code: "print('alive_after_timeout')".to_string(),
+        stdin: None,
+        timeout_secs: 5,
+        created_at_ms: 0,
+    };
+    let res_after = sandbox.execute(&job_after);
+    assert_eq!(res_after.status, JobState::Done, "stderr: {}", res_after.stderr);
+    assert_eq!(res_after.stdout.trim(), "alive_after_timeout");
+}
+
+
 
 

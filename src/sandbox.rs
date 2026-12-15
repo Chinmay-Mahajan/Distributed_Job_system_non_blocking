@@ -1,12 +1,13 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering , AtomicUsize, AtomicU32};
-use std::sync::{Arc, Condvar, Mutex};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config::Config;
@@ -625,7 +626,7 @@ impl DockerSandbox {
         } else {
             let code = exit_status.and_then(|s| s.code());
             let status = match code {
-                Some(0) => JobState::Done,
+                Some(0) => JobState::Done, 
                 _ => JobState::Failed,
             };
             SandboxExecutionResult {
@@ -741,7 +742,7 @@ impl NsjailSandbox {
         Rlimits (rlimit_nproc ) keep track of processes spawned by each uid. So different user's code (which are running with the same uid , start contributing to this limit.) 
         Hence triggering false alarms for fork bombs..
 
-        So we rotate amongst some slots of uids . As long as the num of available uids >= number of workers , then it is mathematically guarenteed that two jobs never share the same uid. 
+        So we rotate amongst some slots of uids . As long as the num of available uids >= number of workers , then it is mathematically guarenteed that two jobs never share the same uid.As long as it is guarenteed that because of timeout limits we can prune long lastinng jobs so we cant loop back to the same uid . 
         In our case we just do an atomic addition each time we run a job (which is way cheaper than say picking a random uid)
         
          */
@@ -984,4 +985,300 @@ impl Sandbox for NsjailSandbox {
         }
     }
 }
+
+// ============================================================================
+// Hardened Python Zygote Sandbox (Pre-warmed Copy-on-Write Forking)
+// ============================================================================
+
+#[derive(Serialize)]
+struct ZygoteRequest<'a> {
+    id: &'a str,
+    code: &'a str,
+    stdin: Option<&'a str>,
+    uid: u32,
+    timeout_secs: u64,
+    mem_bytes: u64,
+    pids_limit: u64,
+    fsize_bytes: u64,
+}
+
+#[derive(Deserialize, Debug)]
+struct ZygoteResponse {
+    id: String,
+    stdout: String,
+    stderr: String,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    duration_ms: u64,
+}
+
+struct ZygoteDaemonHandle {
+    child: Child,
+    stdin: ChildStdin,
+    reader_thread: Option<thread::JoinHandle<()>>,
+}
+
+pub struct ZygoteSandbox {
+    pub rootfs_path: String,
+    pub memory_limit_bytes: u64,
+    pub pids_limit: u64,
+    pub uid_pool_size: u32,
+    next_slot_id: AtomicU32,
+    daemon: Mutex<Option<ZygoteDaemonHandle>>,
+    pending: Arc<Mutex<HashMap<String, mpsc::Sender<ZygoteResponse>>>>,
+    fallback_nsjail: NsjailSandbox,
+}
+
+impl ZygoteSandbox {
+    pub fn new(config: &Config) -> Self {
+        let uid_pool_size = ((config.worker_count * 4).max(16)) as u32;
+        assert!(
+            (uid_pool_size as usize) >= config.worker_count,
+            "Safety invariant violated: Zygote uid_pool_size ({}) must be >= worker_count ({})!",
+            uid_pool_size,
+            config.worker_count
+        );
+
+        let fallback_nsjail = NsjailSandbox::new(config);
+
+        #[cfg(target_os = "macos")]
+        let rootfs_path = resolve_shim_container_path(&config.nsjail_rootfs);
+        #[cfg(not(target_os = "macos"))]
+        let rootfs_path = config.nsjail_rootfs.clone();
+
+        // Pre-imported NumPy + CPython stdlib occupies ~120-160MB of virtual address space
+        // (shared via CoW across all children), so ensure RLIMIT_AS has room above baseline.
+        let memory_limit_bytes = parse_memory_bytes(&config.docker_memory).max(256 * 1024 * 1024);
+
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let daemon = Self::spawn_daemon(&rootfs_path, Arc::clone(&pending))
+            .expect("Failed to start Zygote daemon. Ensure nsjail-dev is running and ./zygote/build.sh has been executed.");
+
+        Self {
+            rootfs_path,
+            memory_limit_bytes,
+            pids_limit: config.docker_pids_limit,
+            uid_pool_size,
+            next_slot_id: AtomicU32::new(0),
+            daemon: Mutex::new(Some(daemon)),
+            pending,
+            fallback_nsjail,
+        }
+    }
+
+    fn spawn_daemon(
+        rootfs_path: &str,
+        pending: Arc<Mutex<HashMap<String, mpsc::Sender<ZygoteResponse>>>>,
+    ) -> Result<ZygoteDaemonHandle, String> {
+        let mut cmd = if cfg!(target_os = "macos") {
+            let mut c = Command::new("docker");
+            c.args([
+                "exec",
+                "-i",
+                "nsjail-dev",
+                "/workspace/zygote/zygote_launcher",
+                rootfs_path,
+                "/workspace/zygote",
+            ]);
+            c
+        } else {
+            let mut c = Command::new("./zygote/zygote_launcher");
+            c.args([rootfs_path, "./zygote"]);
+            c
+        };
+
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn zygote_launcher: {}", e))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Failed to open zygote stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Failed to open zygote stdout".to_string())?;
+
+        let mut reader = BufReader::new(stdout);
+        let mut ready_line = String::new();
+        reader
+            .read_line(&mut ready_line)
+            .map_err(|e| format!("Failed reading Zygote readiness handshake: {}", e))?;
+        if !ready_line.contains("\"ready\":true") {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "Unexpected Zygote readiness handshake: '{}'",
+                ready_line.trim()
+            ));
+        }
+
+        let pending_clone = Arc::clone(&pending);
+        let reader_thread = thread::Builder::new()
+            .name("distjob-zygote-reader".to_string())
+            .spawn(move || {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break, // EOF
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if let Ok(resp) = serde_json::from_str::<ZygoteResponse>(trimmed) {
+                                let tx = pending_clone.lock().unwrap().remove(&resp.id);
+                                if let Some(tx) = tx {
+                                    let _ = tx.send(resp);
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn Zygote reader thread: {}", e))?;
+
+        Ok(ZygoteDaemonHandle {
+            child,
+            stdin,
+            reader_thread: Some(reader_thread),
+        })
+    }
+}
+
+impl Drop for ZygoteSandbox {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.daemon.lock() {
+            if let Some(mut handle) = guard.take() {
+                let _ = handle.stdin.write_all(b"{\"action\":\"shutdown\"}\n");
+                let _ = handle.stdin.flush();
+                drop(handle.stdin);
+                let _ = handle.child.wait();
+                if let Some(t) = handle.reader_thread.take() {
+                    let _ = t.join();
+                }
+            }
+        }
+    }
+}
+
+impl Sandbox for ZygoteSandbox {
+    fn execute(&self, job: &Job) -> SandboxExecutionResult {
+        let lang = job.language.to_lowercase();
+        if !matches!(lang.as_str(), "python" | "python3" | "py") {
+            return self.fallback_nsjail.execute(job);
+        }
+
+        let start = Instant::now();
+        let slot = self.next_slot_id.fetch_add(1, Ordering::Relaxed) % self.uid_pool_size;
+        let execution_uid = 1000 + slot;
+
+        let req = ZygoteRequest {
+            id: &job.id,
+            code: &job.code,
+            stdin: job.stdin.as_deref(),
+            uid: execution_uid,
+            timeout_secs: job.timeout_secs,
+            mem_bytes: self.memory_limit_bytes,
+            pids_limit: self.pids_limit,
+            fsize_bytes: 16 * 1024 * 1024,
+        };
+
+        let mut payload = match serde_json::to_string(&req) {
+            Ok(s) => s,
+            Err(e) => {
+                return SandboxExecutionResult {
+                    status: JobState::Failed,
+                    stdout: String::new(),
+                    stderr: format!("Failed to serialize Zygote request: {}", e),
+                    exit_code: Some(1),
+                    error_message: Some(format!("Serialization error: {}", e)),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                };
+            }
+        };
+        payload.push('\n');
+
+        let (tx, rx) = mpsc::channel();
+        self.pending.lock().unwrap().insert(job.id.clone(), tx);
+
+        // Lock daemon stdin only for the few microseconds needed to write the JSON line
+        {
+            let mut guard = self.daemon.lock().unwrap();
+            let write_res = if let Some(ref mut handle) = *guard {
+                handle
+                    .stdin
+                    .write_all(payload.as_bytes())
+                    .and_then(|_| handle.stdin.flush())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "Zygote daemon is not running",
+                ))
+            };
+
+            if let Err(e) = write_res {
+                self.pending.lock().unwrap().remove(&job.id);
+                return SandboxExecutionResult {
+                    status: JobState::Failed,
+                    stdout: String::new(),
+                    stderr: format!("Failed to dispatch job to Zygote daemon: {}", e),
+                    exit_code: Some(1),
+                    error_message: Some(format!("Zygote dispatch error: {}", e)),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                };
+            }
+        }
+
+        // Wait for Zygote child result (with a small grace buffer above job.timeout_secs)
+        let wait_limit = Duration::from_secs(job.timeout_secs + 5);
+        match rx.recv_timeout(wait_limit) {
+            Ok(resp) => {
+                let status = if resp.timed_out {
+                    JobState::TimedOut
+                } else if resp.exit_code == Some(0) {
+                    JobState::Done
+                } else {
+                    JobState::Failed
+                };
+                SandboxExecutionResult {
+                    status,
+                    stdout: resp.stdout,
+                    stderr: resp.stderr,
+                    exit_code: resp.exit_code,
+                    error_message: if status == JobState::TimedOut {
+                        Some(format!("Job timed out after {} seconds (Zygote)", job.timeout_secs))
+                    } else if status == JobState::Failed {
+                        Some(format!("Process exited with code {:?}", resp.exit_code))
+                    } else {
+                        None
+                    },
+                    duration_ms: resp.duration_ms.max(start.elapsed().as_millis() as u64),
+                }
+            }
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&job.id);
+                SandboxExecutionResult {
+                    status: JobState::TimedOut,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "[Broker] Timed out waiting for Zygote response after {}s.",
+                        job.timeout_secs
+                    ),
+                    exit_code: None,
+                    error_message: Some("Zygote wait timeout".to_string()),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                }
+            }
+        }
+    }
+}
+
 

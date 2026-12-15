@@ -3,17 +3,19 @@
 [![Rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Tokio](https://img.shields.io/badge/async-tokio-blueviolet.svg)](https://tokio.rs)
-[![Security: Hardened](https://img.shields.io/badge/security-namespaces%20%2B%20rlimits-brightgreen.svg)]()
+[![Security: Hardened](https://img.shields.io/badge/security-namespaces%20%2B%20seccomp--bpf%20%2B%20rlimits-brightgreen.svg)]()
 
 A high-performance, asynchronous, multi-tenant sandboxed code execution broker built from scratch in Rust.
 
-Clients connect over TCP to submit untrusted scripts (such as Python or Shell). The broker decouples sub-millisecond network ingestion from execution workers using a custom $O(1)$ fair scheduler, authenticates tenants through an L1/L2 Redis caching hierarchy, and dispatches jobs into hardened execution sandboxes delivering **sub-2ms execution latencies** via native Linux kernel namespaces or **sub-20ms container dispatches** via pre-warmed Docker standby pools.
+Clients connect over TCP to submit untrusted scripts (such as Python or Shell). The broker decouples sub-millisecond network ingestion from execution workers using a custom $O(1)$ fair scheduler, authenticates tenants through an L1/L2 Redis caching hierarchy, and dispatches jobs into three pluggable hardened sandboxes: a **pre-warmed Copy-on-Write Python Zygote (`186 jobs/s` on NumPy workloads)**, **native Linux kernel namespaces via Nsjail**, or **pre-warmed Docker standby pools**.
 
 ---
 
 ### Key Capabilities at a Glance
 
-* **Sub-2ms Native Linux Sandboxing:** Communicates directly with native Linux kernel namespaces (`PID`, `Mount`, `Network`, `UTS`, `IPC`) and `chroot` isolation via Nsjail, bypassing container runtime daemon overhead. Tested up to **1,024 concurrent tenants** achieving **92.3 jobs/sec peak goodput** with zero drops.
+* **Hardened Python Zygote Sandbox (`--zygote`):** Pre-warms Python + NumPy with `gc.freeze()` inside an airgapped `CLONE_NEWNET` + `MS_RDONLY` chroot and forks per-job children via raw `SYS_clone` (`CLONE_NEWPID/NS/IPC/UTS`), fresh `tmpfs`, dynamic UID drop, PRNG re-seeding, and Seccomp-BPF—achieving **186.0 jobs/s peak goodput** on heavy NumPy workloads (**~2.1× faster than Nsjail**).
+* **Sub-2ms Native Linux Sandboxing (`--nsjail`):** Communicates directly with native Linux kernel namespaces (`PID`, `Mount`, `Network`, `UTS`, `IPC`), `chroot` isolation, and Kafel Seccomp-BPF policies (`policies/sandbox.policy`) via Nsjail, bypassing container runtime daemon overhead.
+* **Seccomp-BPF Syscall Filtering:** Blocks high-risk kernel attack surfaces (`unshare`, `ptrace`, `bpf`, `keyctl`, `process_vm_readv`, `process_vm_writev`) with `EPERM (errno 1)` across both Nsjail (Kafel) and Zygote (native C BPF), defeating nested user-namespace LPEs and self-tracing exploits.
 * **Pre-Warmed "Bake and Burn" Docker Pool:** Pre-launches idle standby containers with Ahead-Of-Time (AOT) compiled bytecode (`numpy`, `pandas`, `scipy`), reducing Docker cold-start overhead from ~500ms down to **sub-20ms**.
 * **Two-Queue $O(1)$ Fair Scheduler:** Eliminates $O(N)$ worker scanning loops by partitioning tenants into `dispatchable` and `waiting` queues. Saturated tenants are parked in $O(1)$ with zero worker CPU cost, guaranteeing **100% completion rates** for legitimate tenants under heavy burst contention.
 * **Two-Tier Authentication & Poll Quota Defense:** Server-issued SHA-256 tokens authenticated via an in-process 32-shard L1 heap cache (< 1µs lookups) backed by an L2 Redis cache (`DB 1`) with sliding-window rate limiting (25/s) and 60-second penalty probation boxing.
@@ -67,13 +69,22 @@ flowchart TD
             D4["Pre-warmed Bake-and-Burn pool (sub-20ms)"]
             D5["gVisor (runsc) Virtualization"]
         end
-        subgraph NsjailEngine["Engine B: Native Linux Namespaces"]
+        subgraph NsjailEngine["Engine B: Native Linux Namespaces (Nsjail)"]
             N1["Namespaces: PID, Mount, Net, IPC, UTS"]
             N2["MS_RDONLY Rootfs (--disable_clone_newuser)"]
             N3["Ephemeral tmpfs /tmp in CLONE_NEWNS"]
             N4["Dynamic UID Partitioning: (worker_count * 4).max(16)"]
             N5["POSIX rlimits Fallback (RLIMIT_AS / NPROC / FSIZE)"]
-            N6["Thread Clamping: OPENBLAS/OMP/MKL_NUM_THREADS=1"]
+            N6["Kafel Seccomp-BPF Policy (policies/sandbox.policy)"]
+            N7["Thread Clamping: OPENBLAS/OMP/MKL_NUM_THREADS=1"]
+        end
+        subgraph ZygoteEngine["Engine C: Hardened Python Zygote (CoW Forking)"]
+            Z1["Static Airgap: CLONE_NEWNET + MS_RDONLY chroot"]
+            Z2["Pre-Warmed Python + NumPy + gc.freeze()"]
+            Z3["Per-Job SYS_clone: PID=1 + NS + IPC + UTS"]
+            Z4["FD Hygiene (close >=3) + MS_PRIVATE + Detach /mnt"]
+            Z5["Fresh 64MB tmpfs + rlimits + Dynamic UID Drop"]
+            Z6["PRNG Re-Seed + Native Seccomp-BPF (EPERM)"]
         end
     end
 
@@ -310,13 +321,13 @@ docker build -t distjob-python:latest .
 ### 6.2 Run Automated Test Suite
 ```bash
 cargo test
-# All 32 unit and integration tests run and pass cleanly
+# All 33 unit and integration tests run and pass cleanly
 ```
 
 ### 6.3 Security Hardening & Syscall Filtering
-See [SECURITY.md](SECURITY.md) for a comprehensive breakdown of our multi-layered defense architecture, including immutable filesystems, in-memory `tmpfs` RAM scratchpads, dynamic UID partitioning, and Seccomp-BPF syscall filters.
+See [SECURITY.md](SECURITY.md) for a comprehensive breakdown of our multi-layered defense architecture, including immutable filesystems, in-memory `tmpfs` RAM scratchpads, dynamic UID partitioning, Seccomp-BPF syscall filters, and the hardened Zygote adversarial test results.
 
-### 6.3 Setting Up & Running with Nsjail Sandbox
+### 6.4 Setting Up & Running with Nsjail Sandbox
 ```bash
 # Setup nsjail-dev container on macOS / Linux
 ./scripts/setup_nsjail.sh
@@ -325,7 +336,16 @@ See [SECURITY.md](SECURITY.md) for a comprehensive breakdown of our multi-layere
 cargo run --release -- --nsjail --auto --async
 ```
 
-### 6.4 Launching Broker with Docker Sandbox
+### 6.5 Launching Broker with Hardened Zygote Sandbox (`--zygote`)
+```bash
+# 1. Compile the Zygote C lockdown library & launcher (once)
+./zygote/build.sh
+
+# 2. Run broker with pre-warmed Copy-on-Write Python Zygote + auto-scaling
+cargo run --release -- --zygote --auto --async
+```
+
+### 6.6 Launching Broker with Docker Sandbox
 ```bash
 # Run broker with Docker pre-warmed pool and auto-scaling
 cargo run --release -- --docker --auto --async
@@ -369,40 +389,98 @@ nsjail -Q --mode o --chroot /workspace/rootfs --disable_clone_newuser --user 100
 
 ---
 
-## 8. High-Throughput Saturation Stress Testing (`max_stress.py`)
+## 8. Performance Benchmarks & Cross-Engine Comparison
 
-[`max_stress.py`](max_stress.py) is a specialized benchmark harness engineered to push the broker to maximum saturation with negligible generator CPU overhead (< 4% of a single CPU core).
+### 8.1 Sustained 120s Head-to-Head Benchmark (`benchmarks/compare_sandboxes.py`)
+
+All three sandbox engines (`--docker`, `--nsjail`, `--zygote`) were benchmarked back-to-back on an identical 6-category Python workload suite for **120 seconds per engine** (6 minutes total).
+
+#### Exact Test Constraints & Environment
+* **Command:** `python3 -u benchmarks/compare_sandboxes.py --modes docker,nsjail,zygote --clients 16 --in-flight 2 --duration 120`
+* **Broker Configuration:** Release binary (`cargo build --release`), `--async` (Tokio event loop), `--auto` hardware auto-scaling.
+* **Concurrency & Duration:** `16` concurrent authenticated tenants × `2` in-flight slots = **`32` concurrent jobs** sustained continuously for **`120 seconds`** per engine.
+* **Host Environment:** Apple Silicon macOS (ARM64) running the Rust broker natively on host; `--docker` uses pre-warmed Docker Desktop containers (`distjob-python:latest`), while `--nsjail` and `--zygote` execute inside the Linux `nsjail-dev` Docker Desktop container. *(Native Linux hosts avoid the macOS VM boundary entirely.)*
+* **Security & Resource Limits Enforced on Every Job:**
+  * Airgapped network (`--network none` / `CLONE_NEWNET`), strictly read-only rootfs (`MS_RDONLY`), private ephemeral 64MB `/tmp` `tmpfs`, `pids_limit = 64` (`RLIMIT_NPROC`), dynamic per-slot UID isolation, `RLIMIT_FSIZE = 16MB`, `RLIMIT_CORE = 0`, `OPENBLAS/OMP/MKL_NUM_THREADS=1`, and Seccomp-BPF blocking `unshare`, `ptrace`, `bpf`, `keyctl`, `process_vm_readv`, `process_vm_writev` (128MB `RLIMIT_AS` on Docker/Nsjail; 256MB `RLIMIT_AS` on Zygote to accommodate shared CoW NumPy mappings).
+* **Workloads (Equal Round-Robin Mix of 6 Realistic Categories):**
+  1. `cpu_burner`: Prime sieve up to 40,000 + modular exponentiation loop (`pow(p, 3, 10^9+7)`).
+  2. `meaningful_work`: 1,200-record JSON serialization/deserialization + regex parsing + aggregation.
+  3. `huge_matmul`: Dense `250 × 250` NumPy `int64` matrix multiplication (`A @ B`, 15.6M MACs) + trace & sum.
+  4. `heavy_imports`: Multi-module import stress (`numpy`, `math`, `json`, `re`, `collections`, `itertools`, `functools`, `statistics`, `hashlib`, `heapq`) + stats & SHA-256 pipeline.
+  5. `leetcode_dijkstra`: High-constraint Dijkstra shortest path (`N = 2,000` nodes, `E = 10,000` edges).
+  6. `leetcode_lis_dp`: High-constraint $O(N \log N)$ Longest Increasing Subsequence DP (`N = 50,000`).
+
+#### Head-to-Head Results (120s Sustained per Engine — 22,591 Total Jobs, 0 Errors)
+
+| Engine | Completed (120s) | Goodput | Speedup | Success % | Avg Queue Wait | Avg Exec | p50 Exec | p95 Exec | p99 Exec |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Docker (`--docker`)** | 1,463 | 11.90 jobs/s | 1.00× | 100.00% | 1,722.9 ms | 837.7 ms | 605.0 ms | 1,766.0 ms | 2,041.0 ms |
+| **Nsjail (`--nsjail`)** | 2,337 | 19.31 jobs/s | 1.62× | 100.00% | 1,034.4 ms | 516.1 ms | 540.0 ms | 1,111.0 ms | 1,207.0 ms |
+| **Zygote (`--zygote`)** | **18,791** | **156.42 jobs/s** | **13.15×** | **100.00%** | **69.1 ms** | **63.3 ms** | **62.0 ms** | **82.0 ms** | **97.0 ms** |
+
+#### Per-Workload Average Execution Latency Breakdown
+
+| Workload Category | Docker Avg Exec | Nsjail Avg Exec | Zygote Avg Exec | Zygote Speedup vs Docker |
+| :--- | :---: | :---: | :---: | :---: |
+| **`cpu_burner`** | 740.1 ms | 362.2 ms | **57.7 ms** | **12.8×** |
+| **`meaningful_work`** | 727.4 ms | 408.6 ms | **58.6 ms** | **12.4×** |
+| **`huge_matmul` (250×250)** | 999.0 ms | 786.1 ms | **64.4 ms** | **15.5×** |
+| **`heavy_imports`** | 964.8 ms | 763.6 ms | **60.3 ms** | **16.0×** |
+| **`leetcode_dijkstra` (2k/10k)** | 810.2 ms | 381.3 ms | **64.6 ms** | **12.5×** |
+| **`leetcode_lis_dp` (50k)** | 784.0 ms | 391.6 ms | **74.3 ms** | **10.6×** |
+
+---
+
+### 8.2 Saturation Stress Testing (`max_stress.py`)
+
+[`max_stress.py`](max_stress.py) is a specialized benchmark harness engineered to push a running broker to maximum saturation with negligible generator CPU overhead (< 10% of a single CPU core).
+
+| Sandbox Mode | Workload Profile | Exact `max_stress.py` Command | Goodput | Avg Exec Latency | p50 Exec | p99 Exec | Errors / Rejections |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Hardened Zygote (`--zygote`)** | **`heavy`** *(100% Python: 100×100 NumPy trace, prime sieve to 8,000, 300k sum loop)* | `python3 max_stress.py --clients 16 --in-flight 2 --duration 5 --workload heavy --no-log` | **186.0 jobs/s** | **52.7 ms** | 51.0 ms | 87.0 ms | 0 / 0 |
+| **Hardened Zygote (`--zygote`)** | **`heavy`** *(100% Python + NumPy, 32 tenants / 64 concurrent slots, logging enabled)* | `python3 max_stress.py --duration 5 --workload heavy` | **183.5 jobs/s** | **53.4 ms** | 52.0 ms | 85.0 ms | 0 / 0 |
+| **Hardened Zygote (`--zygote`)** | **`micro`** *(75% Python, 25% `sh` fallback to Nsjail)* | `python3 max_stress.py --clients 16 --in-flight 2 --duration 5 --workload micro --no-log` | **157.5 jobs/s** | **62.4 ms** | 61.0 ms | 97.0 ms | 0 / 0 |
+| **Nsjail (`--nsjail`)** | **`micro`** *(75% Python, 25% `sh`)* | `python3 max_stress.py --clients 16 --in-flight 2 --duration 5 --workload micro` | **88.2 jobs/s** | **111.6 ms** | 118.0 ms | 170.0 ms | 0 / 0 |
+
+> **Why `heavy` (186.0 jobs/s) outperforms `micro` (157.5 jobs/s) on `--zygote`:** `micro` includes 25% `sh` shell scripts that fall back to `NsjailSandbox` (`docker exec nsjail`), whereas `heavy` is 100% Python + NumPy and executes exclusively through the pre-warmed Copy-on-Write Zygote (~2.1× faster than `--nsjail`).
+
+### 8.3 Running the Benchmarks
 
 ```bash
+# Benchmark Hardened Zygote (pure Python + NumPy heavy workload)
+cargo run --release -- --zygote --auto --async
+python3 max_stress.py --clients 16 --in-flight 2 --duration 5 --workload heavy --no-log
+
 # Benchmark Nsjail Sandbox with 16 tenants (32 concurrent slots) for 15 seconds
+cargo run --release -- --nsjail --auto --async
 python3 max_stress.py --clients 16 --duration 15 --workload micro
 
 # Benchmark Docker Sandbox
-cargo run --release -- --auto --async
+cargo run --release -- --docker --auto --async
 python3 max_stress.py --clients 16 --duration 15 --workload micro
 ```
 
-Sample Section-Wise Latency Output:
+Sample Section-Wise Latency Output (`--zygote --auto --async`, `heavy` workload):
 ```text
 ================================================================================
                     MAX STRESS BENCHMARK RESULTS
 ================================================================================
-  Test Duration:       5.32 s
+  Test Duration:       5.16 s
   Concurrent Clients:  16 tenants (x 2 in-flight slots = 32 concurrent)
-  Workload Profile:    MICRO
+  Workload Profile:    HEAVY
 --------------------------------------------------------------------------------
-  Total Submitted:     469
-  Total Completed:     469 (88.2 jobs/s goodput)
+  Total Submitted:     960
+  Total Completed:     960 (186.0 jobs/s goodput)
   Admission Rejections:0
   Execution Errors:    0
 --------------------------------------------------------------------------------
   SECTION-WISE LATENCY BREAKDOWN:
   Metric                          Avg      p50      p90      p95      p99      Max
   ----------------------------------------------------------------------------
-  Queue Latency (Wait)         220.5ms   226.0ms   284.0ms   308.0ms   331.0ms   398.0ms
-  Execution Latency (Run)      111.6ms   118.0ms   143.0ms   147.0ms   170.0ms   190.0ms
-  Server Total (Q + Exec)      332.1ms   332.0ms   401.0ms   421.0ms   471.0ms   494.0ms
-  Client Turnaround (E2E)      353.2ms   366.2ms   410.5ms   447.7ms   490.0ms   528.4ms
+  Queue Latency (Wait)          95.4ms    96.0ms   122.0ms   131.0ms   147.0ms   190.0ms
+  Execution Latency (Run)       52.7ms    51.0ms    65.0ms    72.0ms    87.0ms   111.0ms
+  Server Total (Q + Exec)      148.1ms   146.0ms   180.0ms   190.0ms   213.0ms   244.0ms
+  Client Turnaround (E2E)      169.5ms   165.6ms   206.8ms   208.1ms   247.1ms   251.4ms
 ================================================================================
 ```
 

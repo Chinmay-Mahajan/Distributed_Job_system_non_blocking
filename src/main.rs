@@ -89,6 +89,7 @@ fn main() -> std::io::Result<()> {
             "--auto" => auto_requested = true,
             "--docker" => config.sandbox_type = SandboxType::Docker,
             "--nsjail" => config.sandbox_type = SandboxType::Nsjail,
+            "--zygote" => config.sandbox_type = SandboxType::Zygote,
             "--rootfs" => {
                 if i + 1 < args.len() {
                     config.nsjail_rootfs = args[i + 1].clone();
@@ -230,7 +231,9 @@ fn main() -> std::io::Result<()> {
     // macOS auto-detection for nsjail:
     // If running on macOS with --nsjail and no explicit --nsjail-bin was specified:
     #[cfg(target_os = "macos")]
-    if config.sandbox_type == SandboxType::Nsjail && config.nsjail_bin == "nsjail" {
+    if matches!(config.sandbox_type, SandboxType::Nsjail | SandboxType::Zygote)
+        && config.nsjail_bin == "nsjail"
+    {
         let shim_path = "./scripts/nsjail_docker_shim.sh";
         if std::path::Path::new(shim_path).exists() {
             config.nsjail_bin = shim_path.to_string();
@@ -310,6 +313,11 @@ fn main() -> std::io::Result<()> {
                 format!("{} (Kafel)", config.nsjail_seccomp_policy)
             }
         );
+    } else if config.sandbox_type == SandboxType::Zygote {
+        println!("  Zygote Rootfs:       {}", config.nsjail_rootfs);
+        let uid_pool = (config.worker_count * 4).max(16);
+        println!("  Zygote UID Pool:     {} slots (UIDs 1000..{})", uid_pool, 1000 + uid_pool - 1);
+        println!("  Zygote Isolation:    CLONE_NEWNET (static) + CLONE_NEWPID/NS/IPC/UTS + tmpfs + Seccomp-BPF");
     } else {
         println!("  Prewarmed Pool:      {} (enabled: {})", config.prewarmed_pool_size, config.enable_prewarmed_pool);
     }
