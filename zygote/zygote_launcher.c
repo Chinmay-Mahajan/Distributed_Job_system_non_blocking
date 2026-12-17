@@ -85,6 +85,7 @@ int main(int argc, char *argv[]) {
     setenv("PYTHONUNBUFFERED", "1", 1);
 
     /* run the zygote daemon once the above measures are applied for the zygote process. all forked process (jobs) inherit these.*/
+    // load numpy and other common libs in this python process.
     char *py_argv[] = {
         "/usr/local/bin/python3",
         "-u",

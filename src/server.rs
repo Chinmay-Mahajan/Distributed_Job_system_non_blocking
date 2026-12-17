@@ -27,6 +27,7 @@ pub struct BrokerServer {
     pub auth_manager: Arc<AuthManager>,
     worker_pool: std::sync::Mutex<Option<WorkerPool>>,
     reaper_handle: std::sync::Mutex<Option<JoinHandle<()>>>,
+    pub draining: Arc<AtomicBool>,
     pub shutdown: Arc<AtomicBool>,
     pub sandbox: Arc<dyn Sandbox>,
 }
@@ -40,9 +41,38 @@ impl BrokerServer {
         };
 
         let scheduler = Arc::new(TwoLevelScheduler::from_config(&config));
-        let result_store = Arc::new(ResultStore::with_shards(config.result_ttl, config.store_shards));
+        let result_store = if config.enable_redis_store {
+            Arc::new(
+                ResultStore::with_redis(config.result_ttl, &config.redis_store_url)
+                    .expect("Failed to initialize Redis ResultStore"),
+            )
+        } else {
+            Arc::new(ResultStore::with_shards(config.result_ttl, config.store_shards))
+        };
         let auth_manager = Arc::new(AuthManager::new(&config));
+        let draining = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
+
+        if let Some(metrics_port) = config.metrics_port {
+            let _ = crate::metrics::start_metrics_server(
+                metrics_port,
+                config.worker_count,
+                Arc::clone(&scheduler),
+                Arc::clone(&result_store),
+                Arc::clone(&draining),
+                Arc::clone(&shutdown),
+            )
+            .expect("Failed to bind metrics HTTP port");
+        }
+
+        if result_store.is_redis_backed() {
+            let _ = crate::metrics::start_orphan_consumer(
+                Arc::clone(&scheduler),
+                Arc::clone(&result_store),
+                Arc::clone(&draining),
+                Arc::clone(&shutdown),
+            );
+        }
 
         // Start background result reaper
         let reaper_store = Arc::clone(&result_store);
@@ -67,6 +97,7 @@ impl BrokerServer {
             auth_manager,
             worker_pool: std::sync::Mutex::new(Some(worker_pool)),
             reaper_handle: std::sync::Mutex::new(Some(reaper_handle)),
+            draining,
             shutdown,
             sandbox,
         }
@@ -100,6 +131,7 @@ impl BrokerServer {
                     let scheduler = Arc::clone(&self.scheduler);
                     let result_store = Arc::clone(&self.result_store);
                     let auth_manager = Arc::clone(&self.auth_manager);
+                    let draining = Arc::clone(&self.draining);
                     let config = self.config.clone();
 
                     let builder = std::thread::Builder::new()
@@ -107,9 +139,14 @@ impl BrokerServer {
                         .stack_size(256 * 1024);
 
                     if let Err(e) = builder.spawn(move || {
-                        if let Err(e) =
-                            handle_connection(stream, scheduler, result_store, auth_manager, config)
-                        {
+                        if let Err(e) = handle_connection(
+                            stream,
+                            scheduler,
+                            result_store,
+                            auth_manager,
+                            draining,
+                            config,
+                        ) {
                             eprintln!("Connection error: {}", e);
                         }
                     }) {
@@ -161,6 +198,7 @@ fn handle_connection(
     scheduler: Arc<TwoLevelScheduler>,
     result_store: Arc<ResultStore>,
     auth_manager: Arc<AuthManager>,
+    draining: Arc<AtomicBool>,
     config: Config,
 ) -> std::io::Result<()> {
     let peer_addr = stream.peer_addr()?; // addr IP+port of the client connecting to the server
@@ -300,18 +338,34 @@ fn handle_connection(
                 let job_id = Uuid::new_v4().to_string();
                 let job = Job::new(job_id.clone(), key_hash, language, code, stdin, timeout);
 
-                match scheduler.submit(job.clone()) {
-                    Ok(()) => {
-                        // Insert into result store as Pending only if admitted
+                if draining.load(Ordering::Acquire) {
+                    if result_store.is_redis_backed() {
                         result_store.insert_pending(&job);
-
-                        // Return opaque job_id immediately without blocking!
-                        let resp = format_submit_ok(&job_id, parsed.format);
+                        if result_store.push_orphan_job(&job) {
+                            let resp = format_submit_ok(&job_id, parsed.format);
+                            writer.write_all(resp.as_bytes())?;
+                        } else {
+                            let resp = format_error("Broker draining; failed to hand off job", parsed.format);
+                            writer.write_all(resp.as_bytes())?;
+                        }
+                    } else {
+                        let resp = format_error("Broker draining; please reconnect", parsed.format);
                         writer.write_all(resp.as_bytes())?;
                     }
-                    Err(err_msg) => {
-                        let resp = format_error(&err_msg, parsed.format);
-                        writer.write_all(resp.as_bytes())?;
+                } else {
+                    match scheduler.submit(job.clone()) {
+                        Ok(()) => {
+                            // Insert into result store as Pending only if admitted
+                            result_store.insert_pending(&job);
+
+                            // Return opaque job_id immediately without blocking!
+                            let resp = format_submit_ok(&job_id, parsed.format);
+                            writer.write_all(resp.as_bytes())?;
+                        }
+                        Err(err_msg) => {
+                            let resp = format_error(&err_msg, parsed.format);
+                            writer.write_all(resp.as_bytes())?;
+                        }
                     }
                 }
             }

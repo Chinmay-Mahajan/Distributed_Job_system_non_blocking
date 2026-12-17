@@ -1,0 +1,14 @@
+FROM debian:bookworm-slim
+
+WORKDIR /app
+
+# Pre-compiled native Linux binaries (built via ./cluster/build_broker.sh)
+COPY target-linux/release/distributed_jobv2 /app/distributed_jobv2
+COPY zygote/zygote_launcher /app/zygote/zygote_launcher
+COPY zygote/libzygote_sandbox.so /app/zygote/libzygote_sandbox.so
+COPY zygote/zygote_daemon.py /app/zygote/zygote_daemon.py
+COPY policies /app/policies
+
+EXPOSE 7000 9090
+
+ENTRYPOINT ["/app/distributed_jobv2"]

@@ -13,7 +13,8 @@ Clients connect over TCP to submit untrusted scripts (such as Python or Shell). 
 
 ### Key Capabilities at a Glance
 
-* **Hardened Python Zygote Sandbox (`--zygote`):** Pre-warms Python + NumPy with `gc.freeze()` inside an airgapped `CLONE_NEWNET` + `MS_RDONLY` chroot and forks per-job children via raw `SYS_clone` (`CLONE_NEWPID/NS/IPC/UTS`), fresh `tmpfs`, dynamic UID drop, PRNG re-seeding, and Seccomp-BPF—achieving **186.0 jobs/s peak goodput** on heavy NumPy workloads (**~2.1× faster than Nsjail**).
+* **Hardened Python Zygote Sandbox (`--zygote`):** Pre-warms Python + NumPy with `gc.freeze()` inside an airgapped `CLONE_NEWNET` + `MS_RDONLY` chroot and forks per-job children via raw `SYS_clone` (`CLONE_NEWPID/NS/IPC/UTS`), fresh `tmpfs`, dynamic UID drop, PRNG re-seeding, and Seccomp-BPF—achieving **156.4 jobs/s sustained over 120s** (**13.15× faster than Docker**, **8.10× faster than Nsjail**).
+* **Opt-In Horizontal Autoscaling Cluster (`cluster/` + `src/bin/autoscaler.rs`):** Scales **1 to 5 native-Linux Zygote broker nodes** behind an **HAProxy Layer-4 TCP load balancer** (`balance leastconn`) with a **shared Redis `ResultStore` (`DB 2`)**, per-node HTTP `/health`, `/metrics`, `/drain`, `/undrain` endpoints (`--metrics-port`), **transparent Redis `orphan_jobs` handoff** for persistent sockets during scale-down, and a **parallel, non-blocking, lock-free CAS-guarded Rust autoscaler** (`[AtomicU8; 5]`, proportional jump scaling `1 → 5` in **~0.45–0.75s**, ~1ms mid-drain spike rescue, and **0 dropped jobs**).
 * **Sub-2ms Native Linux Sandboxing (`--nsjail`):** Communicates directly with native Linux kernel namespaces (`PID`, `Mount`, `Network`, `UTS`, `IPC`), `chroot` isolation, and Kafel Seccomp-BPF policies (`policies/sandbox.policy`) via Nsjail, bypassing container runtime daemon overhead.
 * **Seccomp-BPF Syscall Filtering:** Blocks high-risk kernel attack surfaces (`unshare`, `ptrace`, `bpf`, `keyctl`, `process_vm_readv`, `process_vm_writev`) with `EPERM (errno 1)` across both Nsjail (Kafel) and Zygote (native C BPF), defeating nested user-namespace LPEs and self-tracing exploits.
 * **Pre-Warmed "Bake and Burn" Docker Pool:** Pre-launches idle standby containers with Ahead-Of-Time (AOT) compiled bytecode (`numpy`, `pandas`, `scipy`), reducing Docker cold-start overhead from ~500ms down to **sub-20ms**.
@@ -30,89 +31,93 @@ Clients connect over TCP to submit untrusted scripts (such as Python or Shell). 
 
 ## 1. High-Level Architecture
 
-The system decouples network ingestion, two-tier authentication, multi-tenant scheduling, container sandboxing, and result retention into independent, lock-minimized subsystems:
+The system decouples network ingestion, two-tier authentication, multi-tenant scheduling, isolated sandbox execution, result retention, and multi-node horizontal autoscaling into independent subsystems.
+
+### 1.1 Request Lifecycle: Ingress, Two-Tier Auth & O(1) Fair Scheduling
+
+```mermaid
+flowchart LR
+    Clients["Multi-Tenant Clients\n(TCP :7000)"] --> Ingress["TCP Listener\n(Tokio Async / Sync)"]
+    Ingress --> Auth{"Two-Tier Auth\nSHA-256(secret_key)"}
+
+    Auth <-->|"Sub-us Hit"| L1["L1 Heap Cache\n(32-Shard RwLock, 25 polls/s)"]
+    L1 <-->|"Miss / Probation"| L2["L2 Redis (DB 1)\nauth:hash & penalty:hash"]
+
+    Auth -->|"Unauthorized / Quota"| Reject["Fast-Fail Error"]
+    Auth -->|"SUBMIT"| Gate{"Admission Control\nqueued < cap * mult"}
+    Gate -->|"Saturated"| Reject
+    Gate -->|"Admitted"| Sched["Two-Queue O(1) Scheduler\ndispatchable_queue + waiting_queue"]
+
+    Sched -->|"O(1) Pop"| Workers["Worker Pool (1..N)"]
+    Workers -->|"Execute"| Sandbox["Sandbox Engine\n(Zygote / Nsjail / Docker)"]
+    Sandbox -->|"Write Outcome"| Store["ResultStore\n(32-Shard RAM or Redis DB 2)"]
+    Workers -.->|"on_job_completed\nO(1) Promote"| Sched
+
+    Auth -->|"POLL / STATUS"| AuthZ{"Ownership Check\nclient_id == key_hash"}
+    AuthZ -->|"Pop-on-Poll"| Store
+```
+
+### 1.2 Pluggable Sandbox Execution Engines (`Sandbox` Trait)
+
+Workers invoke any of three interchangeable isolation backends through a single `Sandbox` trait:
 
 ```mermaid
 flowchart TD
-    subgraph Clients["Multi-Tenant Ingress (TCP Port 7000)"]
-        C1["Tenant A (High-Frequency Spammer)"]
-        C2["Tenant B (Legitimate Low-Frequency)"]
-        C3["Tenant C (Interactive Client / REPL)"]
+    Worker["Worker Thread"] --> Trait{"Sandbox Trait"}
+
+    Trait -->|--docker| Docker["Engine A: Docker Standby Pool"]
+    Docker --> D1["Bake-and-Burn Pre-Warmed Containers (<20ms)"]
+    D1 --> D2["Airgapped (--network none) + Read-Only Rootfs + 64MB tmpfs"]
+    D2 --> D3["cgroups (128MB / 0.5 CPU / 64 PIDs) + Optional gVisor"]
+
+    Trait -->|--nsjail| Nsjail["Engine B: Native Linux Namespaces (Nsjail)"]
+    Nsjail --> N1["PID, Mount, Net, IPC, UTS Namespaces + MS_RDONLY chroot"]
+    N1 --> N2["Ephemeral RAM tmpfs + Dynamic UID Pool + POSIX rlimits"]
+    N2 --> N3["Kafel Seccomp-BPF (policies/sandbox.policy) + BLAS Thread Clamp"]
+
+    Trait -->|--zygote| Zygote["Engine C: Hardened Python Zygote (CoW Forking)"]
+    Zygote --> Z1["Static Airgap (CLONE_NEWNET + MS_RDONLY) + Pre-Warmed NumPy + gc.freeze()"]
+    Z1 --> Z2["Per-Job SYS_clone (PID=1, NS, IPC, UTS) + FD Hygiene + Fresh 64MB tmpfs"]
+    Z2 --> Z3["Dynamic UID Drop + PRNG Re-Seed + Native C Seccomp-BPF (EPERM)"]
+```
+
+### 1.3 Multi-Node Horizontal Autoscaling & Zero-Drop Orphan Handoff
+
+When deployed in opt-in cluster mode (`cluster/` + `src/bin/autoscaler.rs`), 1–5 resource-capped (`2 CPU`) broker containers run behind HAProxy with shared Redis state and lock-free parallel scaling:
+
+```mermaid
+flowchart LR
+    Clients["Persistent TCP Clients"] --> HAProxy["HAProxy L4 (:7000)\nbalance leastconn"]
+
+    subgraph Fleet["Docker Cluster (1..5 Brokers, 2 CPU each)"]
+        B1["broker-1 (READY)\nZygote + :9091"]
+        B2["broker-2..5 (READY / DRAINING)\nZygote + :9092..9095"]
     end
 
-    subgraph Ingress["Ingress & Admission Layer"]
-        TCP["TCP Listener (Port 7000)<br/>Sync Thread Pool OR Async Tokio Reactor"]
-        Auth{"Two-Tier Auth & Poll Limiter<br/>SHA-256(secret_key)"}
-        L1["L1 Heap Cache (32-Shard RwLock)<br/>Cap: 10,000 | TTL: 120s | Max: 25 polls/s"]
-        L2["L2 Redis Cache (Logical DB 1)<br/>auth:&lt;hash&gt; | penalty:&lt;hash&gt;"]
-        Gate{"Dynamic Admission Control<br/>queued &lt; (in_flight_cap * multiplier)"}
-        Reject["Fast-Fail: -ERR Rate limit / Unauthorized"]
+    HAProxy --> B1
+    HAProxy --> B2
+
+    subgraph SharedRedis["Shared Redis"]
+        R1["DB 1: L2 Auth Cache"]
+        R2["DB 2: Shared ResultStore"]
+        R3["DB 2: orphan_jobs Queue"]
     end
 
-    subgraph Scheduler["Two-Queue O(1) Fair Scheduler"]
-        DQ["dispatchable_queue (VecDeque)<br/>in_flight &lt; cap (Eligible for Worker Pop)"]
-        WQ["waiting_queue (HashSet)<br/>in_flight &gt;= cap (Parked with 0% Scan Overhead)"]
-        PerClient["Per-Client FIFO Queues<br/>client_queues: HashMap[key_hash, VecDeque[Job]]"]
+    B1 <--> R1 & R2
+    B2 <--> R1 & R2
+    B2 -->|"POST /drain:\nForward late SUBMITs"| R3
+    R3 -->|"LPOP Adopt &\nExecute"| B1
+
+    subgraph Scaler["Rust Autoscaler (src/bin/autoscaler.rs)"]
+        Obs["Observer Thread (2s tick)\n/metrics + HAProxy show stat"]
+        Shield["SafetyShield + Proportional Jump\ndesired = ceil(demand / cap)"]
+        CAS["Lock-Free [AtomicU8; 5] CAS\nSTOPPED / STARTING / READY / DRAINING"]
+        Act["Parallel Boot & Drain Threads\n+ ~1ms Mid-Drain Spike Rescue"]
     end
 
-    subgraph Workers["Worker Execution Pool"]
-        W1["Worker Thread 1"]
-        W2["Worker Thread 2"]
-        WN["Worker Thread N"]
-    end
-
-    subgraph Engines["Pluggable Sandbox Engines (Sandbox Trait)"]
-        subgraph DockerEngine["Engine A: Docker Standby Pool"]
-            D1["--network none (Air-gapped)"]
-            D2["--read-only rootfs + 64M tmpfs"]
-            D3["cgroups: 128M / 0.5 CPU / 64 PIDs"]
-            D4["Pre-warmed Bake-and-Burn pool (sub-20ms)"]
-            D5["gVisor (runsc) Virtualization"]
-        end
-        subgraph NsjailEngine["Engine B: Native Linux Namespaces (Nsjail)"]
-            N1["Namespaces: PID, Mount, Net, IPC, UTS"]
-            N2["MS_RDONLY Rootfs (--disable_clone_newuser)"]
-            N3["Ephemeral tmpfs /tmp in CLONE_NEWNS"]
-            N4["Dynamic UID Partitioning: (worker_count * 4).max(16)"]
-            N5["POSIX rlimits Fallback (RLIMIT_AS / NPROC / FSIZE)"]
-            N6["Kafel Seccomp-BPF Policy (policies/sandbox.policy)"]
-            N7["Thread Clamping: OPENBLAS/OMP/MKL_NUM_THREADS=1"]
-        end
-        subgraph ZygoteEngine["Engine C: Hardened Python Zygote (CoW Forking)"]
-            Z1["Static Airgap: CLONE_NEWNET + MS_RDONLY chroot"]
-            Z2["Pre-Warmed Python + NumPy + gc.freeze()"]
-            Z3["Per-Job SYS_clone: PID=1 + NS + IPC + UTS"]
-            Z4["FD Hygiene (close >=3) + MS_PRIVATE + Detach /mnt"]
-            Z5["Fresh 64MB tmpfs + rlimits + Dynamic UID Drop"]
-            Z6["PRNG Re-Seed + Native Seccomp-BPF (EPERM)"]
-        end
-    end
-
-    subgraph Storage["ResultStore & Retention"]
-        RS["32-Shard Lock-Striped Store<br/>Keyed by job_id"]
-        AuthZ{"Strict Ownership Check<br/>result.client_id == key_hash"}
-        Pop["Pop-on-Poll Result Reclamation"]
-        Reaper["Background TTL Janitor Thread"]
-    end
-
-    C1 & C2 & C3 --> TCP
-    TCP --> Auth
-    Auth <-->|"Sub-µs Lookup"| L1
-    L1 <-->|"Miss / Demotion: Single-RTT MGET"| L2
-    Auth -->|"Unauthorized / Quota Exceeded"| Reject
-    Auth -->|"Admitted Submit"| Gate
-    Gate -->|"Capacity Saturated"| Reject
-    Gate -->|"Queued"| PerClient
-    PerClient -->|"Active"| DQ
-    PerClient -->|"Saturated"| WQ
-    DQ -->|"O(1) Pop"| W1 & W2 & WN
-    W1 & W2 & WN --> Engines
-    Engines --> RS
-    W1 & W2 & WN -.->|"on_job_completed: O(1) Promotion"| WQ
-    WQ -.->|"Promoted to"| DQ
-    C1 & C2 & C3 -->|"POLL / STATUS"| AuthZ
-    AuthZ --> Pop
-    Pop --> RS
+    Obs --> Shield --> CAS --> Act
+    Act -->|"ready / drain / maint (:9999)"| HAProxy
+    Act -->|"docker compose up / stop\n+ POST /drain / /undrain"| Fleet
 ```
 
 ---
@@ -213,6 +218,8 @@ The broker provides two distinct execution engines implementing the unified [`Sa
 ---
 
 ## 3. Empirical Performance Benchmarks
+
+> **Scope Note:** All benchmarks in Sections 3 and 8 were executed in **single-node mode with unrestricted access to all host / Docker VM CPU cores** (`--auto`), unlike the opt-in multi-node autoscaling cluster in Section 6.7 where each broker container is explicitly capped at `2.0` CPU cores for elastic resource containment.
 
 ### 3.1 Multi-Tenant Fairness Under Contention (128 Burst Requests)
 Benchmarked against an asymmetric multi-tenant workload (6 clients, 128 burst requests: 85 High-Freq spammers, 33 Med-Freq, 10 Low-Freq legitimate users):
@@ -321,7 +328,7 @@ docker build -t distjob-python:latest .
 ### 6.2 Run Automated Test Suite
 ```bash
 cargo test
-# All 33 unit and integration tests run and pass cleanly
+# All 35 unit and integration tests run and pass cleanly
 ```
 
 ### 6.3 Security Hardening & Syscall Filtering
@@ -350,6 +357,32 @@ cargo run --release -- --zygote --auto --async
 # Run broker with Docker pre-warmed pool and auto-scaling
 cargo run --release -- --docker --auto --async
 ```
+
+### 6.7 Running the Opt-In 5-Node Horizontal Autoscaling Cluster (`cluster/` + `src/bin/autoscaler.rs`)
+
+For multi-node horizontal scaling, the broker supports opt-in **shared Redis `ResultStore`** (`--redis-store` / `--redis-store-url redis://redis:6379/2`) and an HTTP **control & observability endpoint** (`--metrics-port 9090` serving `GET /health`, `GET /metrics`, `POST /drain`, and `POST /undrain`), orchestrated behind **HAProxy** (`mode tcp`, `balance leastconn`, Runtime Admin API on `127.0.0.1:9999`):
+
+```bash
+# 1. Compile native Linux broker + Zygote C binaries & build distjob-broker:latest
+./cluster/build_broker.sh
+
+# 2. Build the parallel CAS-guarded Rust autoscaler
+cargo build --release --bin autoscaler
+
+# 3. Boot minimal cluster (redis + broker-1 + haproxy) & start the Rust autoscaler (1..5 nodes)
+./target/release/autoscaler --boot --cluster-port 7000 --min-nodes 1 --max-nodes 5
+
+# 4. Run the multi-wave autoscaler, orphan-handoff & L1/L2 cache-miss benchmark
+python3 -u benchmarks/benchmark_autoscaler_waves.py
+
+# 5. Shut down the entire cluster cleanly when finished
+docker compose -f cluster/docker-compose.cluster.yml down
+```
+
+* **Non-Blocking Observer + Parallel CAS Actuators (`src/bin/autoscaler.rs`):** Decouples the 2-second Observer loop from slow Docker boots and up-to-65s graceful drains by spawning dedicated background threads coordinated through a lock-free `[AtomicU8; 5]` state machine (`STOPPED / STARTING / READY / DRAINING`) with `compare_exchange` (CAS) guards.
+* **Proportional Jump Scaling & `SafetyShield`:** Computes `desired = ceil((in_flight + queued) / per_node_capacity)` against `effective = count(STARTING | READY)` so parallel `1 → 5` jumps never overshoot, filtered through deterministic bounds, cooldowns, anti-idle/anti-queue vetoes, and low-load hysteresis.
+* **Mid-Drain Spike Rescue & Zero-Drop Orphan Handoff:** Sudden spikes rescue `DRAINING` nodes back to `READY` in ~1ms via `CAS(DRAINING → READY)` + `POST /undrain`. During scale-down, `POST /drain` causes draining brokers to accept late `SUBMIT`s on already-open persistent TCP sockets and forward them to Redis `orphan_jobs`, where healthy peer brokers adopt and execute them transparently (results written to shared Redis `DB 2`).
+* **Verified Live Wave Performance (`benchmarks/benchmark_autoscaler_waves.py`):** **1,582 / 1,582 jobs succeeded (100.00%, 0 dropped)** across 5 load waves + 13,485 genuine & high-frequency polls; parallel `1 → 3 → 5` scale-up in **0.47–0.70s**, parallel `5 → 1` drain in **3.3–3.6s**, **59/59 drain-window jobs completed**, and measured L1→L2 reconnect cache-miss penalty of **`+4.17ms` avg** (`0.64ms` warm L1 hit → `4.81ms` L1 miss → `1.62ms` post-write-through L1 hit).
 
 ---
 
@@ -396,6 +429,7 @@ nsjail -Q --mode o --chroot /workspace/rootfs --disable_clone_newuser --user 100
 All three sandbox engines (`--docker`, `--nsjail`, `--zygote`) were benchmarked back-to-back on an identical 6-category Python workload suite for **120 seconds per engine** (6 minutes total).
 
 #### Exact Test Constraints & Environment
+* **Topology & CPU Allocation:** **Single-node broker with unrestricted access to all host / Docker VM CPU cores** (not resource-capped per container like the 2-CPU-core-per-node autoscaling cluster in Section 6.7).
 * **Command:** `python3 -u benchmarks/compare_sandboxes.py --modes docker,nsjail,zygote --clients 16 --in-flight 2 --duration 120`
 * **Broker Configuration:** Release binary (`cargo build --release`), `--async` (Tokio event loop), `--auto` hardware auto-scaling.
 * **Concurrency & Duration:** `16` concurrent authenticated tenants × `2` in-flight slots = **`32` concurrent jobs** sustained continuously for **`120 seconds`** per engine.

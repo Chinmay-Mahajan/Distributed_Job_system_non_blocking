@@ -46,6 +46,9 @@ pub struct Config {
     pub nsjail_rootfs: String,
     pub nsjail_enable_cgroups: bool,
     pub nsjail_seccomp_policy: String,
+    pub enable_redis_store: bool,
+    pub redis_store_url: String,
+    pub metrics_port: Option<u16>,
 }
 
 impl Default for Config {
@@ -85,6 +88,9 @@ impl Default for Config {
             nsjail_rootfs: "./rootfs".to_string(),
             nsjail_enable_cgroups: false,
             nsjail_seccomp_policy: "./policies/sandbox.policy".to_string(), // applying syscall filtering for problematic syscalls  
+            enable_redis_store: false,
+            redis_store_url: "redis://127.0.0.1:6379/2".to_string(),
+            metrics_port: None,
         }
     }
 }
@@ -170,6 +176,15 @@ impl Config {
         }
         if let Ok(url) = std::env::var("DISTJOB_REDIS_URL") {
             config.redis_url = url;
+        }
+        if let Ok(val) = std::env::var("DISTJOB_REDIS_STORE") {
+            config.enable_redis_store = matches!(val.to_lowercase().as_str(), "true" | "1" | "yes");
+        }
+        if let Ok(url) = std::env::var("DISTJOB_REDIS_STORE_URL") {
+            config.redis_store_url = url;
+        }
+        if let Ok(Ok(port)) = std::env::var("DISTJOB_METRICS_PORT").map(|p| p.parse::<u16>()) {
+            config.metrics_port = Some(port);
         }
         if let Ok(Ok(val)) = std::env::var("DISTJOB_L1_CAP").map(|v| v.parse::<usize>()) {
             config.l1_max_capacity = val;

@@ -161,6 +161,28 @@ fn main() -> std::io::Result<()> {
                     i += 1;
                 }
             }
+            "--redis-store" => config.enable_redis_store = true,
+            "--redis-url" => {
+                if i + 1 < args.len() {
+                    config.redis_url = args[i + 1].clone();
+                    i += 1;
+                }
+            }
+            "--redis-store-url" => {
+                if i + 1 < args.len() {
+                    config.redis_store_url = args[i + 1].clone();
+                    config.enable_redis_store = true;
+                    i += 1;
+                }
+            }
+            "--metrics-port" => {
+                if i + 1 < args.len() {
+                    if let Ok(port) = args[i + 1].parse::<u16>() {
+                        config.metrics_port = Some(port);
+                    }
+                    i += 1;
+                }
+            }
             "--help" | "-h" => {
                 println!("Sandboxed Job Execution Broker (v2)");
                 println!("Usage: cargo run -- [OPTIONS]");
@@ -321,8 +343,17 @@ fn main() -> std::io::Result<()> {
     } else {
         println!("  Prewarmed Pool:      {} (enabled: {})", config.prewarmed_pool_size, config.enable_prewarmed_pool);
     }
-    println!("  ResultStore Shards:  {}", config.store_shards);
+    if config.enable_redis_store {
+        println!("  ResultStore:         Redis ({})", config.redis_store_url);
+    } else {
+        println!("  ResultStore:         In-Memory ({} shards)", config.store_shards);
+    }
     println!("  Result TTL:          {:?}", config.result_ttl);
+    if let Some(port) = config.metrics_port {
+        println!("  Metrics & Health:    http://0.0.0.0:{}/metrics (/health)", port);
+    } else {
+        println!("  Metrics & Health:    Disabled (pass --metrics-port <PORT> to enable)");
+    }
     println!("============================================================");
 
     let bind_addr = config.bind_address.clone();

@@ -1,0 +1,85 @@
+x-broker-common: &broker-common
+  build:
+    context: ..
+    dockerfile: cluster/Dockerfile.broker
+    network: host
+  image: distjob-broker:latest
+  privileged: true
+  cpus: "2.0"
+  mem_limit: 2g
+  depends_on:
+    - redis
+  volumes:
+    - ../rootfs:/app/rootfs:ro
+  command:
+    - --zygote
+    - --async
+    - --bind
+    - 0.0.0.0:7000
+    - --workers
+    - "4"
+    - --rootfs
+    - /app/rootfs
+    - --redis-url
+    - redis://redis:6379/1
+    - --redis-store-url
+    - redis://redis:6379/2
+    - --metrics-port
+    - "9090"
+  networks:
+    - broker-net
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: distjob-redis
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    networks:
+      - broker-net
+
+  haproxy:
+    image: haproxy:2.9-alpine
+    container_name: distjob-haproxy
+    depends_on:
+      - broker-1
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      - "127.0.0.1:${CLUSTER_PORT:-7000}:7000"   # Public TCP broker ingress (default 7000; override with CLUSTER_PORT)
+      - "127.0.0.1:9999:9999"                    # HAProxy Runtime Admin API for autoscaler
+    networks:
+      - broker-net
+
+  broker-1:
+    <<: *broker-common
+    container_name: distjob-broker-1
+    ports:
+      - "127.0.0.1:9091:9090"
+
+  broker-2:
+    <<: *broker-common
+    container_name: distjob-broker-2
+    ports:
+      - "127.0.0.1:9092:9090"
+
+  broker-3:
+    <<: *broker-common
+    container_name: distjob-broker-3
+    ports:
+      - "127.0.0.1:9093:9090"
+
+  broker-4:
+    <<: *broker-common
+    container_name: distjob-broker-4
+    ports:
+      - "127.0.0.1:9094:9090"
+
+  broker-5:
+    <<: *broker-common
+    container_name: distjob-broker-5
+    ports:
+      - "127.0.0.1:9095:9090"
+
+networks:
+  broker-net:
+    driver: bridge

@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod config;
+pub mod metrics;
 pub mod model;
 pub mod protocol;
 pub mod sandbox;

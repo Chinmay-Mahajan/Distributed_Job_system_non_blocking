@@ -1,4 +1,6 @@
 /target
+/target-linux
+/vendor
 __pycache__/
 *.pyc
 *.pyo

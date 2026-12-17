@@ -1013,19 +1013,20 @@ struct ZygoteResponse {
 }
 
 struct ZygoteDaemonHandle {
-    child: Child,
-    stdin: ChildStdin,
-    reader_thread: Option<thread::JoinHandle<()>>,
+    child: Child, // runs the zygote binary container , spawns in as a child process .
+    stdin: ChildStdin, // stdin to that child process.
+    reader_thread: Option<thread::JoinHandle<()>>, // spawning a reader thread to read responses from the sandbox.
 }
 
 pub struct ZygoteSandbox {
+    // shared amongst all workers 
     pub rootfs_path: String,
     pub memory_limit_bytes: u64,
     pub pids_limit: u64,
     pub uid_pool_size: u32,
     next_slot_id: AtomicU32,
-    daemon: Mutex<Option<ZygoteDaemonHandle>>,
-    pending: Arc<Mutex<HashMap<String, mpsc::Sender<ZygoteResponse>>>>,
+    daemon: Mutex<Option<ZygoteDaemonHandle>>, // runs the zygote sandbox binary in the container.
+    pending: Arc<Mutex<HashMap<String, mpsc::Sender<ZygoteResponse>>>>, // hash map of Job Identifer (job id) and a sender handle
     fallback_nsjail: NsjailSandbox,
 }
 
@@ -1071,6 +1072,7 @@ impl ZygoteSandbox {
         pending: Arc<Mutex<HashMap<String, mpsc::Sender<ZygoteResponse>>>>,
     ) -> Result<ZygoteDaemonHandle, String> {
         let mut cmd = if cfg!(target_os = "macos") {
+            // if the host os is not linux , then run the compiled binary inside the nsjail-dev container 
             let mut c = Command::new("docker");
             c.args([
                 "exec",
@@ -1118,6 +1120,8 @@ impl ZygoteSandbox {
             ));
         }
 
+        //block on readline until we recieve a "readiness hanshake" signalling that the zygote child process (job) has finished init. 
+
         let pending_clone = Arc::clone(&pending);
         let reader_thread = thread::Builder::new()
             .name("distjob-zygote-reader".to_string())
@@ -1133,6 +1137,7 @@ impl ZygoteSandbox {
                                 continue;
                             }
                             if let Ok(resp) = serde_json::from_str::<ZygoteResponse>(trimmed) {
+                                // we got a response (non empty and not a EOF) remove that jobid from the pending hashmap and send that job response forward. 
                                 let tx = pending_clone.lock().unwrap().remove(&resp.id);
                                 if let Some(tx) = tx {
                                     let _ = tx.send(resp);
@@ -1144,7 +1149,7 @@ impl ZygoteSandbox {
                 }
             })
             .map_err(|e| format!("Failed to spawn Zygote reader thread: {}", e))?;
-
+        // return the daemon handle with that lanucher binary executing and a stdin to that process and a reader thread to read for responses (we spawn a new thread here cuz readline is blocking)
         Ok(ZygoteDaemonHandle {
             child,
             stdin,
@@ -1208,6 +1213,7 @@ impl Sandbox for ZygoteSandbox {
 
         let (tx, rx) = mpsc::channel();
         self.pending.lock().unwrap().insert(job.id.clone(), tx);
+        // send the transmitting end of the mpsc channel , one for each job 
 
         // Lock daemon stdin only for the few microseconds needed to write the JSON line
         {

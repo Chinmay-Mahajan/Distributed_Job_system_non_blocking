@@ -63,118 +63,97 @@ The system evolved through distinct architectural iterations to overcome real-wo
 
 ## 2. High-Level Architecture & End-to-End Flow
 
-The architecture strictly decouples network ingestion, two-tier tenant authentication, multi-tenant scheduling, execution sandboxing, and result retention into independent, lock-minimized subsystems:
+The architecture strictly decouples network ingestion, two-tier tenant authentication, multi-tenant scheduling, execution sandboxing, result retention, and multi-node horizontal autoscaling into independent, lock-minimized subsystems.
+
+### 2.1 Request Lifecycle: Ingress, Two-Tier Auth & O(1) Fair Scheduling
+
+```mermaid
+flowchart LR
+    Clients["Multi-Tenant Clients\n(TCP :7000)"] --> Ingress["TCP Listener\n(Tokio Async / Sync)"]
+    Ingress --> Auth{"Two-Tier Auth\nSHA-256(secret_key)"}
+
+    Auth <-->|"Sub-us Hit"| L1["L1 Heap Cache\n(32-Shard RwLock, 25 polls/s)"]
+    L1 <-->|"Miss / Probation"| L2["L2 Redis (DB 1)\nauth:hash & penalty:hash"]
+
+    Auth -->|"Unauthorized / Quota"| Reject["Fast-Fail Error"]
+    Auth -->|"SUBMIT"| Gate{"Admission Control\nqueued < cap * mult"}
+    Gate -->|"Saturated"| Reject
+    Gate -->|"Admitted"| Sched["Two-Queue O(1) Scheduler\ndispatchable_queue + waiting_queue"]
+
+    Sched -->|"O(1) Pop"| Workers["Worker Pool (1..N)"]
+    Workers -->|"Execute"| Sandbox["Sandbox Engine\n(Zygote / Nsjail / Docker)"]
+    Sandbox -->|"Write Outcome"| Store["ResultStore\n(32-Shard RAM or Redis DB 2)"]
+    Workers -.->|"on_job_completed\nO(1) Promote"| Sched
+
+    Auth -->|"POLL / STATUS"| AuthZ{"Ownership Check\nclient_id == key_hash"}
+    AuthZ -->|"Pop-on-Poll"| Store
+```
+
+### 2.2 Tri-Engine Sandboxed Execution Layer (`Sandbox` Trait)
 
 ```mermaid
 flowchart TD
-    subgraph Clients["Multi-Tenant Traffic (TCP Port 7000)"]
-        CA["Tenant A (High-Frequency Spammer)"]
-        CB["Tenant B (Legitimate Low-Frequency)"]
-        CC["Tenant C (Interactive Client / REPL)"]
-    end
+    Worker["Worker Thread"] --> Trait{"Sandbox Trait"}
 
-    subgraph Server["Broker Server Layer (Dual Connection Models)"]
-        TCP["TCP Listener (Port 7000)"]
-        ConnLayer["Sync OS Threads (src/server.rs)<br/>OR Async Tokio Green Tasks (src/server_async.rs)"]
-        Proto["Protocol Parser (JSON Lines / Text Mode)"]
-    end
+    Trait -->|--docker| Docker["Engine 1: Docker Standby Pool"]
+    Docker --> D1["Bake-and-Burn Pre-Warmed Containers (<20ms)"]
+    D1 --> D2["Airgapped (--network none) + Read-Only Rootfs + 64MB tmpfs"]
+    D2 --> D3["cgroups (128MB / 0.5 CPU / 64 PIDs) + Optional gVisor"]
 
-    subgraph AuthLayer["Two-Tier Auth, Ownership & Poll Rate Limiter (src/auth.rs)"]
-        AuthGate{"Verify SHA-256(secret_key)<br/>&amp; Enforce Poll Quota (25/s)"}
-        L1["L1 Cache (In-Process Heap)<br/>• 32-Shard RwLock HashMap<br/>• Max Cap: 10,000 | TTL: 120s<br/>• Tracks polls_in_window &amp; strikes"]
-        L2["L2 Cache (Redis Logical DB 1)<br/>• auth:&lt;key_hash&gt; (TTL 3600s)<br/>• penalty:&lt;key_hash&gt; (TTL 60s)<br/>• Single-RTT MGET on L1 miss"]
-        AuthReject["Fast-Fail: -ERR Unauthorized /<br/>Poll rate limit exceeded (L1 Eviction)"]
-    end
+    Trait -->|--nsjail| Nsjail["Engine 2: Native Linux Namespaces (Nsjail)"]
+    Nsjail --> N1["PID, Mount, Net, IPC, UTS Namespaces + MS_RDONLY chroot"]
+    N1 --> N2["Ephemeral RAM tmpfs + Dynamic UID Pool + POSIX rlimits"]
+    N2 --> N3["Kafel Seccomp-BPF (policies/sandbox.policy) + BLAS Thread Clamp"]
 
-    subgraph Admission["Dynamic Admission Gate"]
-        Gate{"Per-Client Queue Limit Check<br/>queued &lt; (in_flight_cap * multiplier)"}
-        Reject["Fast-Fail: -ERR Rate limit exceeded<br/>(Returns immediately; 0 worker cost)"]
-    end
-
-    subgraph Scheduling["Two-Queue O(1) Fair Scheduler"]
-        DQ["dispatchable_queue (VecDeque)<br/>in_flight &lt; cap<br/>• O(1) Instant Worker Pop<br/>• Round-Robin Inter-Tenant Fairness"]
-        WQ["waiting_queue (HashSet)<br/>in_flight &gt;= cap (Saturated)<br/>• 0% Worker Scan Overhead<br/>• Promoted on completion in O(1)"]
-        PerClientQ["Per-Client Isolated FIFO Queues<br/>client_queues: HashMap[key_hash, VecDeque[Job]]"]
-    end
-
-    subgraph Workers["Worker Pool (Fixed-Size)"]
-        W1["Worker Thread 1"]
-        W2["Worker Thread 2"]
-        WN["Worker Thread N"]
-    end
-
-    subgraph SandboxEnv["Tri-Engine Sandboxed Execution Layer (Pluggable via Sandbox Trait)"]
-        subgraph DockerGVisor["Engine 1: Docker + Standby Pool + gVisor"]
-            S1["--network none (Air-gapped isolation)"]
-            S2["--memory 128m --cpus 0.5 (cgroups caps)"]
-            S3["--pids-limit 64 (Fork-bomb defense)"]
-            S4["--read-only rootfs + 64m tmpfs quota"]
-            S5["Pre-warmed Bake-and-Burn pool (sub-20ms)"]
-            S6["--runtime runsc (gVisor syscall virtualization)"]
-        end
-        subgraph NsjailEngine["Engine 2: Native Linux Namespaces (Nsjail)"]
-            N1["Namespaces: PID, Mount, Net, UTS, IPC"]
-            N2["MS_RDONLY Rootfs (--disable_clone_newuser)"]
-            N3["Ephemeral tmpfs /tmp in CLONE_NEWNS"]
-            N4["Dynamic UID Partitioning: (worker_count * 4).max(16)"]
-            N5["POSIX rlimits Fallback (RLIMIT_AS/NPROC/FSIZE/CORE)"]
-            N6["Kafel Seccomp-BPF Policy (policies/sandbox.policy)"]
-            N7["Thread Clamping: OPENBLAS/OMP/MKL_NUM_THREADS=1"]
-        end
-        subgraph ZygoteEngine["Engine 3: Hardened Python Zygote (CoW Forking)"]
-            Z1["Static Airgap: CLONE_NEWNET + MS_RDONLY chroot"]
-            Z2["Pre-Warmed Python + NumPy + gc.freeze()"]
-            Z3["Single-Threaded Selector Loop + SIGCHLD Self-Pipe"]
-            Z4["Per-Job SYS_clone: PID=1 + NS + IPC + UTS"]
-            Z5["FD Hygiene + MS_PRIVATE + Detach /mnt + tmpfs"]
-            Z6["rlimits + Dynamic UID Drop + PRNG Re-Seed + Seccomp-BPF"]
-        end
-    end
-
-    subgraph Storage["Result Store & Lifecycle"]
-        RS["32-Shard Lock-Striped Result Store (job_id -&gt; JobResult)"]
-        OwnerCheck{"Ownership Verification<br/>result.client_id == key_hash"}
-        StateMach["State Machine: Pending -&gt; Running -&gt; Done|Failed|TimedOut"]
-        Reaper["Background TTL Janitor (Shard-by-shard sweep)"]
-    end
-
-    CA & CB & CC -->|"REGISTER / SUBMIT / POLL / STATUS"| TCP
-    TCP --> ConnLayer
-    ConnLayer --> Proto
-    Proto --> AuthGate
-
-    AuthGate <-->|"Sub-µs Lookup"| L1
-    L1 <-->|"L1 Miss: MGET / Strike Demotion"| L2
-    AuthGate -->|"Invalid key or Poll Quota Exceeded"| AuthReject
-    AuthGate -->|"Verified SUBMIT (key_hash)"| Gate
-    AuthGate -->|"Verified POLL / STATUS (key_hash)"| OwnerCheck
-
-    Gate -->|"Over quota"| Reject
-    Gate -->|"Admitted"| PerClientQ
-
-    PerClientQ -->|"in_flight &lt; cap"| DQ
-    PerClientQ -->|"in_flight &gt;= cap"| WQ
-    Proto -.->|"Immediate job_id (Non-blocking)"| ConnLayer
-
-    DQ -->|"O(1) Pop Next Eligible Job"| Workers
-    Workers -->|"Update Status: Running"| RS
-    Workers -->|"Execute Script in Container"| SandboxEnv
-    SandboxEnv -->|"Capture stdout/stderr (1MB cap)"| Workers
-    Workers -->|"Record Result: Done/Failed/TimedOut"| RS
-
-    Workers -.->|"on_job_completed: Slot opened"| WQ
-    WQ -.->|"Promoted to"| DQ
-    OwnerCheck -->|"Authorized"| RS
-    OwnerCheck -->|"Cross-tenant mismatch"| AuthReject
-    Reaper -->|"Purge Expired Records (TTL)"| RS
+    Trait -->|--zygote| Zygote["Engine 3: Hardened Python Zygote (CoW Forking)"]
+    Zygote --> Z1["Static Airgap (CLONE_NEWNET + MS_RDONLY) + Pre-Warmed NumPy + gc.freeze()"]
+    Z1 --> Z2["Single-Threaded Selector + SIGCHLD Self-Pipe + Per-Job SYS_clone"]
+    Z2 --> Z3["FD Hygiene + Fresh 64MB tmpfs + Dynamic UID Drop + Native C Seccomp-BPF"]
 ```
+
+### 2.3 Multi-Node Horizontal Autoscaling & Zero-Drop Orphan Handoff
+
+```mermaid
+flowchart LR
+    Clients["Persistent TCP Clients"] --> HAProxy["HAProxy L4 (:7000)\nbalance leastconn"]
+
+    subgraph Fleet["Docker Cluster (1..5 Brokers, 2 CPU each)"]
+        B1["broker-1 (READY)\nZygote + :9091"]
+        B2["broker-2..5 (READY / DRAINING)\nZygote + :9092..9095"]
+    end
+
+    HAProxy --> B1
+    HAProxy --> B2
+
+    subgraph SharedRedis["Shared Redis"]
+        R1["DB 1: L2 Auth Cache"]
+        R2["DB 2: Shared ResultStore"]
+        R3["DB 2: orphan_jobs Queue"]
+    end
+
+    B1 <--> R1 & R2
+    B2 <--> R1 & R2
+    B2 -->|"POST /drain:\nForward late SUBMITs"| R3
+    R3 -->|"LPOP Adopt &\nExecute"| B1
+
+    subgraph Scaler["Rust Autoscaler (src/bin/autoscaler.rs)"]
+        Obs["Observer Thread (2s tick)\n/metrics + HAProxy show stat"]
+        Shield["SafetyShield + Proportional Jump\ndesired = ceil(demand / cap)"]
+        CAS["Lock-Free [AtomicU8; 5] CAS\nSTOPPED / STARTING / READY / DRAINING"]
+        Act["Parallel Boot & Drain Threads\n+ ~1ms Mid-Drain Spike Rescue"]
+    end
+
+    Obs --> Shield --> CAS --> Act
+    Act -->|"ready / drain / maint (:9999)"| HAProxy
+    Act -->|"docker compose up / stop\n+ POST /drain / /undrain"| Fleet
+```
+
 
 ---
 
 ## 3. Detailed Component Methodology
 
 ### 3.1 Networking Layer: Dual Connection Models
-
 The broker implements two complete, interchangeable server implementations selectable at startup via `--sync` (default) or `--async` (`DISTJOB_ASYNC=1`):
 
 #### 1. Synchronous Thread-per-Connection ([`src/server.rs`](src/server.rs))
@@ -360,6 +339,8 @@ flowchart LR
 ---
 
 ## 4. Empirical Performance Benchmarks & Validation
+
+> **Scope Note:** All benchmarks in Section 4 were executed in **single-node mode with unrestricted access to all host / Docker VM CPU cores** (`--auto`), unlike the opt-in multi-node autoscaling cluster (`cluster/` + `src/bin/autoscaler.rs`) where each broker container is explicitly capped at `2.0` CPU cores for elastic resource containment.
 
 ### 4.1 Multi-Tenant Fairness Under Contention (128 Burst Requests)
 Stress testing against asymmetric multi-tenant workloads (6 clients, 128 burst requests: 85 High-Freq spammers, 33 Med-Freq, 10 Low-Freq legitimate users):

@@ -1,0 +1,8 @@
+/target
+/rootfs
+/.git
+/vendor
+*.log
+benchmarks/benchmark_results_*.json
+__pycache__/
+*.pyc
