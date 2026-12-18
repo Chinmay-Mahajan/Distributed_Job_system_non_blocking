@@ -14,7 +14,7 @@ Clients connect over TCP to submit untrusted scripts (such as Python or Shell). 
 ### Key Capabilities at a Glance
 
 * **Hardened Python Zygote Sandbox (`--zygote`):** Pre-warms Python + NumPy with `gc.freeze()` inside an airgapped `CLONE_NEWNET` + `MS_RDONLY` chroot and forks per-job children via raw `SYS_clone` (`CLONE_NEWPID/NS/IPC/UTS`), fresh `tmpfs`, dynamic UID drop, PRNG re-seeding, and Seccomp-BPF—achieving **156.4 jobs/s sustained over 120s** (**13.15× faster than Docker**, **8.10× faster than Nsjail**).
-* **Opt-In Horizontal Autoscaling Cluster (`cluster/` + `src/bin/autoscaler.rs`):** Scales **1 to 5 native-Linux Zygote broker nodes** behind an **HAProxy Layer-4 TCP load balancer** (`balance leastconn`) with a **shared Redis `ResultStore` (`DB 2`)**, per-node HTTP `/health`, `/metrics`, `/drain`, `/undrain` endpoints (`--metrics-port`), **transparent Redis `orphan_jobs` handoff** for persistent sockets during scale-down, and a **parallel, non-blocking, lock-free CAS-guarded Rust autoscaler** (`[AtomicU8; 5]`, proportional jump scaling `1 → 5` in **~0.45–0.75s**, ~1ms mid-drain spike rescue, and **0 dropped jobs**).
+* **Opt-In Horizontal Autoscaling Cluster (`cluster/` + `src/bin/autoscaler.rs`):** Scales **1 to 5 native-Linux Zygote broker nodes** (`2 CPU` each) running in **L7 HTTP/1.1 mode (`--http`)** behind **HAProxy (`mode http`, `balance leastconn`, `option http-server-close`)** for **0% TCP connection pinning**, backed by **shared Redis (`DB 1` L2 Auth + `IP:port` guard, `DB 2` `ResultStore` + `orphan_jobs`)** and a **parallel, lock-free CAS-guarded Rust autoscaler** (`[AtomicU8; 5]`, `1 → 5` scale-up in **~0.5–0.75s**, cooldown-exempt ~1ms mid-drain spike rescue, and **0 dropped jobs**).
 * **Sub-2ms Native Linux Sandboxing (`--nsjail`):** Communicates directly with native Linux kernel namespaces (`PID`, `Mount`, `Network`, `UTS`, `IPC`), `chroot` isolation, and Kafel Seccomp-BPF policies (`policies/sandbox.policy`) via Nsjail, bypassing container runtime daemon overhead.
 * **Seccomp-BPF Syscall Filtering:** Blocks high-risk kernel attack surfaces (`unshare`, `ptrace`, `bpf`, `keyctl`, `process_vm_readv`, `process_vm_writev`) with `EPERM (errno 1)` across both Nsjail (Kafel) and Zygote (native C BPF), defeating nested user-namespace LPEs and self-tracing exploits.
 * **Pre-Warmed "Bake and Burn" Docker Pool:** Pre-launches idle standby containers with Ahead-Of-Time (AOT) compiled bytecode (`numpy`, `pandas`, `scipy`), reducing Docker cold-start overhead from ~500ms down to **sub-20ms**.
@@ -87,18 +87,18 @@ When deployed in opt-in cluster mode (`cluster/` + `src/bin/autoscaler.rs`), 1�
 
 ```mermaid
 flowchart LR
-    Clients["Persistent TCP Clients"] --> HAProxy["HAProxy L4 (:7000)\nbalance leastconn"]
+    Clients["HTTP/1.1 Keep-Alive Clients"] --> HAProxy["HAProxy L7 HTTP (:7000)\nbalance leastconn + forwardfor"]
 
-    subgraph Fleet["Docker Cluster (1..5 Brokers, 2 CPU each)"]
+    subgraph Fleet["Docker Cluster (1..5 Brokers, --http, 2 CPU each)"]
         B1["broker-1 (READY)\nZygote + :9091"]
         B2["broker-2..5 (READY / DRAINING)\nZygote + :9092..9095"]
     end
 
-    HAProxy --> B1
-    HAProxy --> B2
+    HAProxy -->|"Per-Request L7\n(0% Pinning)"| B1
+    HAProxy -->|"Per-Request L7\n(0% Pinning)"| B2
 
     subgraph SharedRedis["Shared Redis"]
-        R1["DB 1: L2 Auth Cache"]
+        R1["DB 1: L2 Auth + IP:port Guard"]
         R2["DB 2: Shared ResultStore"]
         R3["DB 2: orphan_jobs Queue"]
     end
@@ -112,7 +112,7 @@ flowchart LR
         Obs["Observer Thread (2s tick)\n/metrics + HAProxy show stat"]
         Shield["SafetyShield + Proportional Jump\ndesired = ceil(demand / cap)"]
         CAS["Lock-Free [AtomicU8; 5] CAS\nSTOPPED / STARTING / READY / DRAINING"]
-        Act["Parallel Boot & Drain Threads\n+ ~1ms Mid-Drain Spike Rescue"]
+        Act["Parallel Boot & Drain Threads\n+ Cooldown-Exempt ~1ms Rescue"]
     end
 
     Obs --> Shield --> CAS --> Act
@@ -360,7 +360,7 @@ cargo run --release -- --docker --auto --async
 
 ### 6.7 Running the Opt-In 5-Node Horizontal Autoscaling Cluster (`cluster/` + `src/bin/autoscaler.rs`)
 
-For multi-node horizontal scaling, the broker supports opt-in **shared Redis `ResultStore`** (`--redis-store` / `--redis-store-url redis://redis:6379/2`) and an HTTP **control & observability endpoint** (`--metrics-port 9090` serving `GET /health`, `GET /metrics`, `POST /drain`, and `POST /undrain`), orchestrated behind **HAProxy** (`mode tcp`, `balance leastconn`, Runtime Admin API on `127.0.0.1:9999`):
+For multi-node horizontal scaling, the broker supports opt-in **L7 HTTP/1.1 REST ingress** (`--http`, while single-node runs default to raw TCP for benchmarking), **shared Redis `ResultStore`** (`--redis-store` / `--redis-store-url redis://redis:6379/2`), and an HTTP **control & observability endpoint** (`--metrics-port 9090` serving `GET /health`, `GET /metrics`, `POST /drain`, and `POST /undrain`), orchestrated behind **HAProxy L7** (`mode http`, `balance leastconn`, `option http-server-close`, `option forwardfor`, `X-Client-Port`, Runtime Admin API on `127.0.0.1:9999`):
 
 ```bash
 # 1. Compile native Linux broker + Zygote C binaries & build distjob-broker:latest
@@ -372,17 +372,20 @@ cargo build --release --bin autoscaler
 # 3. Boot minimal cluster (redis + broker-1 + haproxy) & start the Rust autoscaler (1..5 nodes)
 ./target/release/autoscaler --boot --cluster-port 7000 --min-nodes 1 --max-nodes 5
 
-# 4. Run the multi-wave autoscaler, orphan-handoff & L1/L2 cache-miss benchmark
-python3 -u benchmarks/benchmark_autoscaler_waves.py
+# 4. Run the progressive 6-wave autoscaler, traffic & latency benchmark (generates 5-panel PNG plot)
+python3 -u benchmarks/benchmark_autoscaler_waves.py --wave-scale 0.8 --peak-clients 24 --hf-pollers 6 --hf-poll-ms 25
 
 # 5. Shut down the entire cluster cleanly when finished
 docker compose -f cluster/docker-compose.cluster.yml down
 ```
 
+* **L7 HTTP/1.1 Ingress (`src/http_ingress.rs`, `--http`):** Exposes `POST /v1/register`, `POST /v1/jobs`, `GET /v1/jobs/{id}`, `GET /v1/jobs/{id}/status`, and `GET /health` with HTTP/1.1 keep-alive, `X-Cache-Status: L1-HIT | L2-MISS` telemetry headers, and a cluster-wide Redis `IP:port` registration guard (`X-Forwarded-For` + `X-Client-Port`) that prevents single-connection key minting without blocking shared institutional NAT IPs. Switching HAProxy from L4 `mode tcp` to L7 `mode http` eliminated connection pinning completely, boosting Wave 4/5 peak throughput by **2.5×** with even 5-way load balance across `broker-1..5`.
 * **Non-Blocking Observer + Parallel CAS Actuators (`src/bin/autoscaler.rs`):** Decouples the 2-second Observer loop from slow Docker boots and up-to-65s graceful drains by spawning dedicated background threads coordinated through a lock-free `[AtomicU8; 5]` state machine (`STOPPED / STARTING / READY / DRAINING`) with `compare_exchange` (CAS) guards.
-* **Proportional Jump Scaling & `SafetyShield`:** Computes `desired = ceil((in_flight + queued) / per_node_capacity)` against `effective = count(STARTING | READY)` so parallel `1 → 5` jumps never overshoot, filtered through deterministic bounds, cooldowns, anti-idle/anti-queue vetoes, and low-load hysteresis.
-* **Mid-Drain Spike Rescue & Zero-Drop Orphan Handoff:** Sudden spikes rescue `DRAINING` nodes back to `READY` in ~1ms via `CAS(DRAINING → READY)` + `POST /undrain`. During scale-down, `POST /drain` causes draining brokers to accept late `SUBMIT`s on already-open persistent TCP sockets and forward them to Redis `orphan_jobs`, where healthy peer brokers adopt and execute them transparently (results written to shared Redis `DB 2`).
-* **Verified Live Wave Performance (`benchmarks/benchmark_autoscaler_waves.py`):** **1,582 / 1,582 jobs succeeded (100.00%, 0 dropped)** across 5 load waves + 13,485 genuine & high-frequency polls; parallel `1 → 3 → 5` scale-up in **0.47–0.70s**, parallel `5 → 1` drain in **3.3–3.6s**, **59/59 drain-window jobs completed**, and measured L1→L2 reconnect cache-miss penalty of **`+4.17ms` avg** (`0.64ms` warm L1 hit → `4.81ms` L1 miss → `1.62ms` post-write-through L1 hit).
+* **Proportional Jump Scaling, `SafetyShield` & Cooldown-Exempt Spike Rescue:** Computes `desired = ceil((in_flight + queued) / per_node_capacity)` against `effective = count(STARTING | READY)` so parallel `1 → 5` jumps never overshoot, filtered through deterministic bounds, cooldowns, anti-idle/anti-queue vetoes, and low-load hysteresis. Sudden bursts during scale-down bypass cooldown to rescue warm `DRAINING` nodes back to `READY` in ~1ms via `CAS(DRAINING → READY)` + `POST /undrain`.
+* **Zero-Drop Orphan Handoff:** During scale-down, `POST /drain` causes draining brokers to accept late `POST /v1/jobs` submissions and forward them to Redis `orphan_jobs`, where healthy peer brokers adopt and execute them transparently (results written to shared Redis `DB 2`).
+* **Verified Live 6-Wave Performance (`benchmarks/benchmark_autoscaler_waves.py`):** **3,256 / 3,256 jobs succeeded (100.00%, 0 dropped)** across 6 progressive load waves + 12,470 genuine & high-frequency polls; parallel `1 → 5` scale-up in **0.54–0.75s**, parallel `5 → 1` drain in **3.3–3.5s**, **57/57 drain-window jobs completed**, and ground-truth `X-Cache-Status` L1→L2 Redis lookup penalty of **`+0.04ms` avg** (`0.92ms` L1-HIT vs. `0.96ms` L2-MISS across 3,420 cross-node misses).
+
+![Progressive Wave Autoscaling & Latency Response](benchmarks/autoscaler_wave_response.png)
 
 ---
 

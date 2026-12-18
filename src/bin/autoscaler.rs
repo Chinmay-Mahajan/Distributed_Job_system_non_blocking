@@ -51,6 +51,10 @@ Though the client does eventually have to be kicked off the broker , we can atle
 by not having the client deal with sepearate error cases like rate limit exhaustion or timeout or broker disconnect. and for the client dealing with this error is simply just 
 reconnect and poll with the old secret key (assuming it still lives in cache... in which case the broker faces L1 cache penalty as L1 cache is in memory storage and L2 on redis) 
 since we do write through to l1 once a miss happens we can be sure that next request doesnt result in that extra delay.
+
+optionally switching to HTTP connections as then we can load balance against incoming REQUESTS . prev we only balacned new connections that lead to Pinning of clients to a single broker 
+leadiing to increased latency.
+
 */
 
 
@@ -244,6 +248,7 @@ struct HaServerStat {
 struct ClusterSnapshot {
     effective_nodes: usize,
     ready_nodes: usize,
+    draining_nodes: usize,
     total_queued: usize,
     total_in_flight: usize,
     total_workers: usize,
@@ -310,11 +315,23 @@ impl SafetyShield {
             };
         }
 
-        // Enforce cooldown window (except if below min_nodes floor)
+        // Enforce cooldown window (except if below min_nodes floor OR rescuing warm DRAINING nodes!)
         if snap.effective_nodes >= self.min_nodes {
             if let Some(last) = self.last_scale_at {
                 let elapsed = now.saturating_duration_since(last);
                 if elapsed < self.cooldown {
+                    // Warm Mid-Drain Spike Rescue bypasses cooldown (~1ms, zero container churn!)
+                    if raw_delta > 0 && snap.draining_nodes > 0 && (snap.total_queued > 0 || snap.utilization >= 0.50) {
+                        let rescue_delta = raw_delta.min(snap.draining_nodes as isize);
+                        self.low_load_streak = 0;
+                        return ScaleDecision {
+                            delta: rescue_delta,
+                            reason: format!(
+                                "SPIKE RESCUE {:+} (bypass cooldown, draining={}, demand={})",
+                                rescue_delta, snap.draining_nodes, total_demand
+                            ),
+                        };
+                    }
                     let rem = (self.cooldown - elapsed).as_secs_f64();
                     return ScaleDecision {
                         delta: 0,
@@ -879,6 +896,7 @@ fn main() {
 
         let effective_nodes = state.count_effective(cfg.max_nodes);
         let ready_nodes = state.count_state(cfg.max_nodes, STATE_READY);
+        let draining_nodes = state.count_state(cfg.max_nodes, STATE_DRAINING);
         let utilization = if total_workers > 0 {
             total_in_flight as f64 / total_workers as f64
         } else {
@@ -888,6 +906,7 @@ fn main() {
         let snap = ClusterSnapshot {
             effective_nodes,
             ready_nodes,
+            draining_nodes,
             total_queued,
             total_in_flight,
             total_workers,
@@ -965,6 +984,7 @@ mod tests {
         let snap_spike = ClusterSnapshot {
             effective_nodes: 1,
             ready_nodes: 1,
+            draining_nodes: 0,
             total_queued: 10,
             total_in_flight: 4,
             total_workers: 4,
@@ -977,6 +997,7 @@ mod tests {
         let snap_booting = ClusterSnapshot {
             effective_nodes: 4,
             ready_nodes: 1,
+            draining_nodes: 0,
             total_queued: 10,
             total_in_flight: 4,
             total_workers: 4,
@@ -995,6 +1016,7 @@ mod tests {
         let snap_idle_up = ClusterSnapshot {
             effective_nodes: 1,
             ready_nodes: 1,
+            draining_nodes: 0,
             total_queued: 0,
             total_in_flight: 5, // artificially high demand vs workers=20 -> 25% util
             total_workers: 20,
@@ -1008,6 +1030,7 @@ mod tests {
         let snap_q_down = ClusterSnapshot {
             effective_nodes: 4,
             ready_nodes: 4,
+            draining_nodes: 0,
             total_queued: 1,
             total_in_flight: 1,
             total_workers: 16,
@@ -1021,6 +1044,7 @@ mod tests {
         let snap_low = ClusterSnapshot {
             effective_nodes: 4,
             ready_nodes: 4,
+            draining_nodes: 0,
             total_queued: 0,
             total_in_flight: 0,
             total_workers: 16,
@@ -1030,5 +1054,20 @@ mod tests {
         assert_eq!(shield.evaluate(&snap_low, t0 + Duration::from_secs(4)).delta, 0);
         let dec_down = shield.evaluate(&snap_low, t0 + Duration::from_secs(6));
         assert_eq!(dec_down.delta, -3);
+
+        // 1s later (inside 10s cooldown!) a sudden spike hits while 3 nodes are DRAINING:
+        // Warm Mid-Drain Spike Rescue MUST bypass cooldown and rescue up to draining_nodes!
+        let snap_rescue = ClusterSnapshot {
+            effective_nodes: 1,
+            ready_nodes: 1,
+            draining_nodes: 3,
+            total_queued: 8,
+            total_in_flight: 4,
+            total_workers: 4,
+            utilization: 1.0,
+        };
+        let dec_rescue = shield.evaluate(&snap_rescue, t0 + Duration::from_secs(7));
+        assert_eq!(dec_rescue.delta, 2); // ceil(12/4)=3 -> want +2, rescued immediately!
+        assert!(dec_rescue.reason.contains("SPIKE RESCUE"));
     }
 }

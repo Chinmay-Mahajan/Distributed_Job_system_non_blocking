@@ -111,6 +111,11 @@ fn main() -> std::io::Result<()> {
             }
             "--async" => config.enable_async_server = true,
             "--sync" => config.enable_async_server = false,
+            "--http" => {
+                config.enable_http = true;
+                config.enable_async_server = true; // L7 HTTP ingress runs on the async Tokio reactor
+            }
+            "--tcp" => config.enable_http = false,
             "--workers" | "-w" => {
                 if i + 1 < args.len() {
                     if let Ok(val) = args[i + 1].parse::<usize>() {
@@ -191,6 +196,8 @@ fn main() -> std::io::Result<()> {
                 println!("  --auto                   Auto-scale workers, pool size, client cap, and shards based on hardware");
                 println!("  --async                  Run using Asynchronous Tokio connection model");
                 println!("  --sync                   Run using Synchronous thread-per-connection model (default)");
+                println!("  --http                   Serve L7 HTTP/1.1 REST API instead of raw TCP (implies --async)");
+                println!("  --tcp                    Serve raw TCP line protocol (default)");
                 println!("  --docker                 Run using Docker sandbox (default)");
                 println!("  --nsjail                 Run using lightweight Linux nsjail sandbox");
                 println!("  --rootfs <DIR>           Rootfs directory for nsjail (default: ./rootfs)");

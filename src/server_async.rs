@@ -112,8 +112,14 @@ impl AsyncBrokerServer {
     /// Run the async server loop accepting connections via Tokio.
     /// Spawns a lightweight asynchronous green task per incoming connection.
     pub async fn run_listener(&self, listener: TcpListener) -> std::io::Result<()> {
+        let proto_label = if self.config.enable_http {
+            "ASYNC TOKIO / L7 HTTP/1.1"
+        } else {
+            "ASYNC TOKIO / RAW TCP"
+        };
         println!(
-            "Sandboxed Job Execution Broker (v2) [ASYNC TOKIO MODEL] listening on {}",
+            "Sandboxed Job Execution Broker (v2) [{}] listening on {}",
+            proto_label,
             listener.local_addr()?
         );
         println!(
@@ -149,18 +155,39 @@ impl AsyncBrokerServer {
             let config = self.config.clone();
 
             // Spawn lightweight Tokio task instead of a 256KB OS thread!
-            tokio::spawn(async move {
-                if let Err(e) =
-                    handle_connection_async(stream, scheduler, result_store, auth_manager, draining, config)
-                        .await
-                {
-                    if e.kind() != std::io::ErrorKind::UnexpectedEof
-                        && e.kind() != std::io::ErrorKind::ConnectionReset
+            if config.enable_http {
+                tokio::spawn(async move {
+                    if let Err(e) = crate::http_ingress::handle_http_connection(
+                        stream,
+                        scheduler,
+                        result_store,
+                        auth_manager,
+                        draining,
+                        config,
+                    )
+                    .await
                     {
-                        eprintln!("Async connection error: {}", e);
+                        if e.kind() != std::io::ErrorKind::UnexpectedEof
+                            && e.kind() != std::io::ErrorKind::ConnectionReset
+                        {
+                            eprintln!("Async HTTP connection error: {}", e);
+                        }
                     }
-                }
-            });
+                });
+            } else {
+                tokio::spawn(async move {
+                    if let Err(e) =
+                        handle_connection_async(stream, scheduler, result_store, auth_manager, draining, config)
+                            .await
+                    {
+                        if e.kind() != std::io::ErrorKind::UnexpectedEof
+                            && e.kind() != std::io::ErrorKind::ConnectionReset
+                        {
+                            eprintln!("Async connection error: {}", e);
+                        }
+                    }
+                });
+            }
         }
 
         Ok(())
@@ -229,7 +256,12 @@ async fn handle_connection_async(
         }
 
         // Enforce both the per-connection idle timeout and the issued secret_key lifetime deadline
-        let mut wait_duration = config.client_idle_timeout;
+        // When draining, clamp idle timeout to 2s so lingering clients shed cleanly.
+        let mut wait_duration = if draining.load(Ordering::Acquire) {
+            config.client_idle_timeout.min(Duration::from_secs(2))
+        } else {
+            config.client_idle_timeout
+        };
         if let Some(deadline) = key_expires_at {
             let remaining_key_ttl = deadline.saturating_duration_since(Instant::now());
             if remaining_key_ttl.is_zero() {

@@ -365,3 +365,148 @@ fn test_redis_orphan_job_handoff() {
     assert_eq!(adopted.code, "print(99)");
 }
 
+#[test]
+fn test_l7_http_ingress_keep_alive_and_routes() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use distributed_jobv2::auth::AuthManager;
+    use distributed_jobv2::config::Config;
+    use distributed_jobv2::http_ingress::handle_http_connection;
+    use distributed_jobv2::scheduler::TwoLevelScheduler;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (port, store, _server_task) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = Config::default();
+        let scheduler = Arc::new(TwoLevelScheduler::from_config(&config));
+        let store = Arc::new(ResultStore::new(Duration::from_secs(60)));
+        let auth = Arc::new(AuthManager::new(&config));
+        let draining = Arc::new(AtomicBool::new(false));
+
+        let store_clone = Arc::clone(&store);
+        let task = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ = handle_http_connection(stream, scheduler, store_clone, auth, draining, config).await;
+            }
+        });
+        (port, store, task)
+    });
+
+    // Helper to send one HTTP/1.1 request and read response over a persistent keep-alive TcpStream
+    let send_http = |stream: &mut TcpStream, req: &str| -> (String, String) {
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        // Read until \r\n\r\n
+        while !buf.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            buf.push(byte[0]);
+        }
+        let header_str = String::from_utf8_lossy(&buf).to_string();
+        let content_len: usize = header_str
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("content-length") {
+                    v.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 {
+            stream.read_exact(&mut body).unwrap();
+        }
+        (header_str, String::from_utf8_lossy(&body).to_string())
+    };
+
+    let mut sock = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+
+    // 1. GET /health
+    let (h, b) = send_http(&mut sock, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(h.starts_with("HTTP/1.1 200 OK"), "health: {}", h);
+    assert!(b.contains("\"status\":\"ok\""));
+
+    // 2. POST /v1/register with X-Forwarded-For + X-Client-Port (verifies IP:port registration guard)
+    let (h, b) = send_http(
+        &mut sock,
+        "POST /v1/register HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.42\r\nX-Client-Port: 51234\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert!(h.starts_with("HTTP/1.1 200 OK"), "register: {}", h);
+    let reg: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(reg["client_ip"], "203.0.113.42");
+    assert_eq!(reg["client_peer"], "203.0.113.42:51234");
+    let key = reg["secret_key"].as_str().unwrap().to_string();
+
+    // 2b. Duplicate POST /v1/register from SAME IP:port must be blocked (409 Conflict)
+    let (h_dup, _) = send_http(
+        &mut sock,
+        "POST /v1/register HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.42\r\nX-Client-Port: 51234\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert!(h_dup.starts_with("HTTP/1.1 409 Conflict"), "dup register: {}", h_dup);
+
+    // 2c. Another client behind the SAME institutional NAT IP with a DIFFERENT port must succeed (200 OK)
+    let (h_nat, _) = send_http(
+        &mut sock,
+        "POST /v1/register HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.42\r\nX-Client-Port: 51235\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert!(h_nat.starts_with("HTTP/1.1 200 OK"), "same NAT diff port: {}", h_nat);
+
+    // 3. POST /v1/jobs without Bearer -> 401
+    let payload = r#"{"language":"python","code":"print(42)"}"#;
+    let (h, _) = send_http(
+        &mut sock,
+        &format!(
+            "POST /v1/jobs HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            payload.len(),
+            payload
+        ),
+    );
+    assert!(h.starts_with("HTTP/1.1 401 Unauthorized"));
+
+    // 4. POST /v1/jobs with Bearer -> 202 Accepted (on SAME keep-alive connection!)
+    let (h, b) = send_http(
+        &mut sock,
+        &format!(
+            "POST /v1/jobs HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{}",
+            key,
+            payload.len(),
+            payload
+        ),
+    );
+    assert!(h.starts_with("HTTP/1.1 202 Accepted"), "submit: {} {}", h, b);
+    let sub: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let job_id = sub["job_id"].as_str().unwrap().to_string();
+
+    // Simulate worker completion in store
+    store.set_completed(
+        &job_id,
+        ExecutionOutcome {
+            status: JobState::Done,
+            stdout: "42\n".into(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            error_message: None,
+            duration_ms: 11,
+        },
+    );
+
+    // 5. GET /v1/jobs/{id} with Bearer -> 200 OK + Done + stdout
+    let (h, b) = send_http(
+        &mut sock,
+        &format!(
+            "GET /v1/jobs/{} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            job_id, key
+        ),
+    );
+    assert!(h.starts_with("HTTP/1.1 200 OK"), "poll: {} {}", h, b);
+    let poll: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(poll["status"], "Done");
+    assert_eq!(poll["stdout"], "42\n");
+}
+

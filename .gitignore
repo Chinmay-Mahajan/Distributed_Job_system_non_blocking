@@ -16,6 +16,7 @@ zygote/libzygote_sandbox.so
 *.o
 *.dylib
 
-# Benchmark JSON output artifacts
+# Benchmark JSON & temporary timestamped plot artifacts
 benchmarks/benchmark_results_*.json
+benchmarks/benchmark_waves_plot_*.png
 

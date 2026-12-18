@@ -16,10 +16,13 @@ Measures and reports:
 """
 
 import argparse
+import collections
 import concurrent.futures
+import http.client
 import json
 import os
 import random
+import re
 import signal
 import socket
 import statistics
@@ -140,33 +143,52 @@ class MetricsCollector:
         self.e2e_latencies_ms = []
         self.submit_latencies_ms = []
 
-        # Cache latency tracking:
-        # - l1_hit_poll_ms: normal POLL on warm connection (secret_key already in broker's L1 RAM)
-        # - l1_miss_reconnect_ms: FIRST request (POLL or SUBMIT) right after reconnecting to a new broker
-        #   with the SAME secret_key (misses new broker's L1 -> hits shared L2 Redis -> write-through to L1)
-        # - post_miss_l1_hit_ms: SECOND request immediately after a reconnect miss (proves L1 write-through)
-        # - high_freq_poll_ms: aggressive poller RTT (captures L1 hits + L2 rate-limit demotion)
+        # Ground-truth cache latency tracking via broker `X-Cache-Status: L1-HIT | L2-MISS` header
         self.l1_hit_poll_ms = []
-        self.l1_miss_reconnect_ms = []
-        self.post_miss_l1_hit_ms = []
+        self.l2_miss_rpc_ms = []
+        self.l1_hit_submit_ms = []
         self.high_freq_poll_ms = []
         self.high_freq_polls_total = 0
         self.genuine_polls_total = 0
         self.poll_errors = 0
 
-        # Per-wave snapshots
+        # Per-wave snapshots & time-series buckets (1-second resolution from traffic start)
+        self.t0 = time.time()
         self.wave_reports = []
+        self.wave_spans = []
         self.scaling_events = []
+        self.scale_markers = []  # list of (t_s, kind, short_label)
+        self.ts_jobs_done = collections.defaultdict(int)
+        self.ts_e2e_lat_ms = collections.defaultdict(list)
+        self.ts_submit_lat_ms = collections.defaultdict(list)
+        self.ts_poll_lat_ms = collections.defaultdict(list)
+
+    def reset_t0(self):
+        with self.lock:
+            self.t0 = time.time()
+
+    def elapsed(self):
+        return max(0.0, time.time() - self.t0)
 
     def record_scaling_event(self, elapsed_s, line):
         with self.lock:
             self.scaling_events.append({"t": round(elapsed_s, 2), "event": line})
+            m_up = re.search(r"SCALE UP (\+\d+) \((\d+ -> \d+)", line)
+            m_dn = re.search(r"SCALE DOWN (-\d+) \((\d+ -> \d+)", line)
+            m_rs = re.search(r"SPIKE RESCUE (\+\d+)", line)
+            if m_up:
+                self.scale_markers.append((elapsed_s, "up", f"UP {m_up.group(2)}"))
+            elif m_dn:
+                self.scale_markers.append((elapsed_s, "down", f"DOWN {m_dn.group(2)}"))
+            elif m_rs:
+                self.scale_markers.append((elapsed_s, "rescue", f"RESCUE {m_rs.group(1)}"))
 
 
 class PersistentBrokerClient:
     """
-    Persistent TCP client that registers ONCE, keeps its secret_key across broker
-    drains/restarts, and measures L1 cache-miss latency on the first RPC after reconnect.
+    Persistent HTTP/1.1 keep-alive client speaking L7 REST to HAProxy (`mode http`).
+    Registers ONCE and keeps the SAME secret_key across all requests; HAProxy balances
+    every individual POST/GET across all healthy brokers with zero TCP connection pinning!
     """
 
     def __init__(self, host, port, metrics: MetricsCollector, is_high_freq=False):
@@ -174,8 +196,7 @@ class PersistentBrokerClient:
         self.port = port
         self.metrics = metrics
         self.is_high_freq = is_high_freq
-        self.sock = None
-        self.rfile = None
+        self.conn = None
         self.secret_key = None
         self.needs_l1_miss_measurement = False
         self.needs_post_miss_hit_measurement = False
@@ -183,36 +204,41 @@ class PersistentBrokerClient:
 
     def connect(self):
         self.close()
-        self.sock = socket.create_connection((self.host, self.port), timeout=12.0)
-        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.rfile = self.sock.makefile("r", encoding="utf-8")
+        self.conn = http.client.HTTPConnection(self.host, self.port, timeout=12.0)
+        self.conn.connect()
+        if self.conn.sock:
+            self.conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
     def close(self):
         try:
-            if self.rfile:
-                self.rfile.close()
+            if self.conn:
+                self.conn.close()
         except Exception:
             pass
-        try:
-            if self.sock:
-                self.sock.close()
-        except Exception:
-            pass
-        self.sock = None
-        self.rfile = None
+        self.conn = None
 
-    def _rpc(self, payload):
+    def _http(self, method, path, body_obj=None, include_auth=True):
+        headers = {"Connection": "keep-alive"}
+        if include_auth and self.secret_key:
+            headers["Authorization"] = f"Bearer {self.secret_key}"
+        body = None
+        if body_obj is not None:
+            body = json.dumps(body_obj).encode()
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(body))
+
         t0 = time.perf_counter()
-        raw = (json.dumps(payload) + "\n").encode()
-        self.sock.sendall(raw)
-        line = self.rfile.readline()
+        self.conn.request(method, path, body=body, headers=headers)
+        resp = self.conn.getresponse()
+        raw = resp.read()
         rtt_ms = (time.perf_counter() - t0) * 1000.0
-        if not line:
-            raise EOFError("Broker closed socket (likely scaled down / stopped)")
-        return json.loads(line.strip()), rtt_ms
+        status_code = resp.status
+        cache_status = resp.getheader("X-Cache-Status")
+        parsed = json.loads(raw.decode()) if raw else {}
+        return status_code, parsed, rtt_ms, cache_status
 
     def reconnect_keeping_key(self):
-        """Reconnect to HAProxy keeping the SAME secret_key (triggers L1 miss -> L2 Redis lookup)."""
+        """Reconnect HTTP keep-alive socket to HAProxy keeping the SAME secret_key."""
         for attempt in range(6):
             try:
                 self.connect()
@@ -223,35 +249,36 @@ class PersistentBrokerClient:
                     self.needs_post_miss_hit_measurement = False
                 return True
             except Exception:
-                time.sleep(0.15 * (attempt + 1))
+                time.sleep(0.12 * (attempt + 1))
         return False
 
     def register(self):
-        resp, _ = self._rpc({"action": "REGISTER"})
-        if resp.get("status") != "ok":
-            raise RuntimeError(f"REGISTER failed: {resp}")
-        self.secret_key = resp["secret_key"]
-        return self.secret_key
+        for attempt in range(5):
+            try:
+                code, resp, _, _ = self._http("POST", "/v1/register", body_obj=None, include_auth=False)
+                if code == 200 and resp.get("status") == "ok":
+                    self.secret_key = resp["secret_key"]
+                    return self.secret_key
+            except (http.client.HTTPException, EOFError, ConnectionResetError, BrokenPipeError, OSError):
+                self.connect()
+            time.sleep(0.2 * (attempt + 1))
+        raise RuntimeError("POST /v1/register failed after 5 attempts")
 
-    def _record_cache_rtt(self, rtt_ms, is_poll=False):
+    def _record_cache_rtt(self, rtt_ms, cache_status, is_poll=False):
         with self.metrics.lock:
-            if self.needs_l1_miss_measurement:
-                self.metrics.l1_miss_reconnect_ms.append(rtt_ms)
-                self.needs_l1_miss_measurement = False
-                self.needs_post_miss_hit_measurement = True
-            elif self.needs_post_miss_hit_measurement:
-                self.metrics.post_miss_l1_hit_ms.append(rtt_ms)
-                self.needs_post_miss_hit_measurement = False
-            elif is_poll:
-                if self.is_high_freq:
-                    self.metrics.high_freq_poll_ms.append(rtt_ms)
+            if cache_status == "L2-MISS":
+                self.metrics.l2_miss_rpc_ms.append(rtt_ms)
+            elif cache_status == "L1-HIT":
+                if is_poll:
+                    if self.is_high_freq:
+                        self.metrics.high_freq_poll_ms.append(rtt_ms)
+                    else:
+                        self.metrics.l1_hit_poll_ms.append(rtt_ms)
                 else:
-                    self.metrics.l1_hit_poll_ms.append(rtt_ms)
+                    self.metrics.l1_hit_submit_ms.append(rtt_ms)
 
     def submit(self, code, timeout_secs=20):
         payload = {
-            "action": "SUBMIT",
-            "secret_key": self.secret_key,
             "language": "python",
             "code": code,
             "timeout_secs": timeout_secs,
@@ -259,15 +286,15 @@ class PersistentBrokerClient:
         reconnected = False
         for _ in range(3):
             try:
-                resp, rtt_ms = self._rpc(payload)
-                self._record_cache_rtt(rtt_ms, is_poll=False)
-                if resp.get("status") == "ok":
+                status_code, resp, rtt_ms, cache_status = self._http("POST", "/v1/jobs", body_obj=payload)
+                self._record_cache_rtt(rtt_ms, cache_status, is_poll=False)
+                if status_code in (200, 202) and resp.get("status") == "ok":
                     with self.metrics.lock:
                         self.metrics.submit_latencies_ms.append(rtt_ms)
+                        self.metrics.ts_submit_lat_ms[int(self.metrics.elapsed())].append(rtt_ms)
                     return resp["job_id"], reconnected
-                # If rate-limited or queue full, brief backoff and retry
                 time.sleep(0.08)
-            except (EOFError, ConnectionResetError, BrokenPipeError, OSError):
+            except (http.client.HTTPException, EOFError, ConnectionResetError, BrokenPipeError, OSError):
                 reconnected = True
                 if not self.reconnect_keeping_key():
                     break
@@ -275,40 +302,39 @@ class PersistentBrokerClient:
             self.metrics.submit_errors += 1
         return None, reconnected
 
-    def poll_until_done(self, job_id, poll_interval_s=0.10, timeout_s=35.0):
-        """Poll until terminal state; transparently reconnects if owning broker stopped mid-job."""
+    def poll_until_done(self, job_id, poll_interval_s=0.10, timeout_s=35.0, rng=None):
+        """Poll GET /v1/jobs/{id} until terminal state; transparently handles keep-alive resets."""
         deadline = time.time() + timeout_s
         survived_disconnect = False
         while time.time() < deadline:
             try:
-                resp, rtt_ms = self._rpc({
-                    "action": "POLL",
-                    "secret_key": self.secret_key,
-                    "job_id": job_id,
-                })
-                self._record_cache_rtt(rtt_ms, is_poll=True)
+                status_code, resp, rtt_ms, cache_status = self._http("GET", f"/v1/jobs/{job_id}")
+                self._record_cache_rtt(rtt_ms, cache_status, is_poll=True)
                 with self.metrics.lock:
+                    self.metrics.ts_poll_lat_ms[int(self.metrics.elapsed())].append(rtt_ms)
                     if self.is_high_freq:
                         self.metrics.high_freq_polls_total += 1
                     else:
                         self.metrics.genuine_polls_total += 1
 
                 status = resp.get("status")
-                if status in ("Done", "Failed", "TimedOut"):
+                if status_code == 200 and status in ("Done", "Failed", "TimedOut"):
                     return status, survived_disconnect
-                if status == "error":
-                    # Could be transient or expired
+                if status_code in (403, 404):
                     with self.metrics.lock:
                         self.metrics.poll_errors += 1
-                    if "not found" in resp.get("error", "").lower():
-                        return "Lost", survived_disconnect
-            except (EOFError, ConnectionResetError, BrokenPipeError, OSError):
+                    return "Lost", survived_disconnect
+                if status_code >= 400:
+                    with self.metrics.lock:
+                        self.metrics.poll_errors += 1
+            except (http.client.HTTPException, EOFError, ConnectionResetError, BrokenPipeError, OSError):
                 survived_disconnect = True
                 if not self.reconnect_keeping_key():
                     return "Lost", survived_disconnect
                 continue
 
-            time.sleep(poll_interval_s)
+            jitter = rng.uniform(0.85, 1.15) if rng is not None else 1.0
+            time.sleep(poll_interval_s * jitter)
         return "TimeoutWait", survived_disconnect
 
 
@@ -344,6 +370,10 @@ def run_wave(
     cluster_draining_flag,
     stagger_new_clients=False,
     prefer_newest_clients=False,
+    genuine_poll_s=0.11,
+    hf_poll_s=0.008,
+    workload_choices=None,
+    seed=42,
 ):
     """Run one load wave with a mix of genuine clients + high-frequency pollers."""
     print(
@@ -351,6 +381,7 @@ def run_wave(
         f"(duration={duration_s}s | genuine={genuine_clients} | high_freq_pollers={high_freq_clients}) ---"
     )
     wave_start = time.time()
+    wave_t_start = metrics.elapsed()
     wave_end = wave_start + duration_s
 
     # Snapshot counters before wave
@@ -381,8 +412,8 @@ def run_wave(
         client_pool.append(c)
         active_clients.append(c)
 
-    delayed_clients_slots = [None] * delayed_new
     pool_lock = threading.Lock()
+    active_workloads = workload_choices if workload_choices else WORKLOAD_NAMES
 
     def worker_fn(slot_idx: int, existing_client, delay_s: float, is_hf: bool):
         if delay_s > 0:
@@ -401,11 +432,11 @@ def run_wave(
             client = existing_client
             client.is_high_freq = is_hf
 
-        rng = random.Random(wave_idx * 1000 + slot_idx)
-        poll_interval = 0.008 if client.is_high_freq else 0.11
+        rng = random.Random(seed * 100_000 + wave_idx * 1000 + slot_idx)
+        poll_interval = hf_poll_s if client.is_high_freq else genuine_poll_s
 
         while time.time() < wave_end:
-            wname = rng.choice(WORKLOAD_NAMES)
+            wname = rng.choice(active_workloads)
             code = WORKLOADS[wname]
             t_submit = time.perf_counter()
             was_draining = cluster_draining_flag[0]
@@ -420,14 +451,17 @@ def run_wave(
                     metrics.submitted_during_drain += 1
 
             status, survived_disconnect = client.poll_until_done(
-                job_id, poll_interval_s=poll_interval, timeout_s=35.0
+                job_id, poll_interval_s=poll_interval, timeout_s=35.0, rng=rng
             )
             e2e_ms = (time.perf_counter() - t_submit) * 1000.0
 
             with metrics.lock:
                 if status == "Done":
+                    t_bucket = int(metrics.elapsed())
                     metrics.jobs_done += 1
                     metrics.e2e_latencies_ms.append(e2e_ms)
+                    metrics.ts_jobs_done[t_bucket] += 1
+                    metrics.ts_e2e_lat_ms[t_bucket].append(e2e_ms)
                     if was_draining:
                         metrics.completed_during_drain += 1
                     if survived_disconnect:
@@ -458,8 +492,10 @@ def run_wave(
         time.sleep(duration_s)
 
     elapsed = time.time() - wave_start
+    wave_t_end = metrics.elapsed()
     nodes, draining, q, run = poll_cluster_health()
     with metrics.lock:
+        metrics.wave_spans.append((wave_idx, name, wave_t_start, wave_t_end))
         w_done = metrics.jobs_done - start_done
         w_fail = (metrics.jobs_failed + metrics.jobs_timed_out) - start_fail
         w_reconn = metrics.transport_reconnects - start_reconnects
@@ -486,6 +522,187 @@ def run_wave(
     )
 
 
+def generate_plots(metrics: MetricsCollector, node_count_samples, out_png_path: str):
+    """Render a 5-panel time-series dashboard: Throughput+Nodes, Overall Traffic, Job E2E p50/p99, Submit p50/p99, Poll p50/p99."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("[!] matplotlib not installed; skipping plot generation (pip install matplotlib)")
+        return False
+
+    max_t = max(
+        [0]
+        + list(metrics.ts_jobs_done.keys())
+        + list(metrics.ts_e2e_lat_ms.keys())
+        + list(metrics.ts_submit_lat_ms.keys())
+        + list(metrics.ts_poll_lat_ms.keys())
+        + [int(s[0]) for s in node_count_samples]
+    )
+    times = list(range(0, max_t + 1))
+
+    throughput = [metrics.ts_jobs_done.get(t, 0) for t in times]
+    submit_rate = [len(metrics.ts_submit_lat_ms.get(t, [])) for t in times]
+    poll_rate = [len(metrics.ts_poll_lat_ms.get(t, [])) for t in times]
+    total_traffic = [submit_rate[i] + poll_rate[i] for i in range(len(times))]
+
+    e2e_t, e2e_p50, e2e_p99 = [], [], []
+    for t in times:
+        vals = metrics.ts_e2e_lat_ms.get(t)
+        if vals:
+            e2e_t.append(t)
+            e2e_p50.append(percentile(vals, 50))
+            e2e_p99.append(percentile(vals, 99))
+
+    sub_t, sub_p50, sub_p99 = [], [], []
+    for t in times:
+        vals = metrics.ts_submit_lat_ms.get(t)
+        if vals:
+            sub_t.append(t)
+            sub_p50.append(percentile(vals, 50))
+            sub_p99.append(percentile(vals, 99))
+
+    pol_t, pol_p50, pol_p99 = [], [], []
+    for t in times:
+        vals = metrics.ts_poll_lat_ms.get(t)
+        if vals:
+            pol_t.append(t)
+            pol_p50.append(percentile(vals, 50))
+            pol_p99.append(percentile(vals, 99))
+
+    node_t = [s[0] for s in node_count_samples]
+    node_y = [s[1] for s in node_count_samples]
+
+    fig, axes = plt.subplots(5, 1, figsize=(14, 16), sharex=True, dpi=150)
+    fig.patch.set_facecolor("#ffffff")
+    fig.suptitle(
+        "Sandboxed Job Execution Broker (v2) — Progressive Wave Autoscaling, Traffic & Latency Response",
+        fontsize=14,
+        fontweight="bold",
+        y=0.99,
+    )
+
+    def decorate_waves_and_scaling(ax, annotate_labels=False):
+        ax.grid(True, linestyle=":", alpha=0.45)
+        for idx, (w_idx, w_name, ts, te) in enumerate(metrics.wave_spans):
+            if idx % 2 == 1:
+                ax.axvspan(ts, te, color="#f1f5f9", alpha=0.7, zorder=0)
+            if annotate_labels:
+                short_w = f"W{w_idx}"
+                ax.text(
+                    (ts + te) / 2.0,
+                    0.96,
+                    short_w,
+                    transform=ax.get_xaxis_transform(),
+                    ha="center",
+                    va="top",
+                    fontsize=8.5,
+                    fontweight="bold",
+                    color="#475569",
+                )
+        for idx, (t_ev, kind, lbl) in enumerate(metrics.scale_markers):
+            color = "#16a34a" if kind == "up" else ("#dc2626" if kind == "down" else "#d97706")
+            ax.axvline(t_ev, color=color, linestyle="--", linewidth=1.4, alpha=0.85, zorder=4)
+            if annotate_labels:
+                y_pos = 0.84 - (idx % 2) * 0.12
+                ax.text(
+                    t_ev + 0.35,
+                    y_pos,
+                    lbl,
+                    transform=ax.get_xaxis_transform(),
+                    fontsize=8,
+                    fontweight="bold",
+                    color=color,
+                    bbox=dict(boxstyle="round,pad=0.2", fc="white", ec=color, alpha=0.9),
+                    zorder=5,
+                )
+
+    # Panel 1: Throughput (Completed jobs/s) + Submit Demand (submits/s) + Active Brokers (1..5)
+    ax1 = axes[0]
+    decorate_waves_and_scaling(ax1, annotate_labels=True)
+    l1 = ax1.plot(times, throughput, color="#2563eb", linewidth=2.1, label="Completed Throughput (jobs/s)", zorder=3)
+    ax1.fill_between(times, throughput, color="#2563eb", alpha=0.14, zorder=2)
+    l1_sub = ax1.plot(times, submit_rate, color="#0d9488", linewidth=1.4, linestyle=":", label="Incoming Submits (submits/s)", zorder=3)
+    ax1.set_ylabel("Jobs / sec", color="#1d4ed8", fontweight="bold")
+    ax1.set_ylim(bottom=0)
+
+    ax1_r = ax1.twinx()
+    l2 = ax1_r.step(node_t, node_y, where="post", color="#0f172a", linewidth=2.2, linestyle="-", label="Active Brokers (1..5)", zorder=3)
+    ax1_r.set_ylabel("Active Brokers", color="#0f172a", fontweight="bold")
+    ax1_r.set_ylim(0, 6)
+    ax1_r.set_yticks([1, 2, 3, 4, 5])
+    lines = l1 + l1_sub + l2
+    ax1.legend(lines, [l.get_label() for l in lines], loc="upper left", fontsize=8.5, framealpha=0.92)
+    ax1.set_title("1. Cluster Throughput, Submit Rate & Horizontal Scaling Response vs. Time", loc="left", fontsize=11, fontweight="bold")
+
+    # Panel 2: Overall Traffic Levels (Submits/s + Polls/s = Total Req/s)
+    ax2 = axes[1]
+    decorate_waves_and_scaling(ax2, annotate_labels=False)
+    ax2.stackplot(
+        times,
+        submit_rate,
+        poll_rate,
+        labels=["Submits / sec (POST /v1/jobs)", "Polls / sec (GET /v1/jobs/{id})"],
+        colors=["#14b8a6", "#6366f1"],
+        alpha=0.35,
+        zorder=2,
+    )
+    ax2.plot(times, total_traffic, color="#1e293b", linewidth=1.8, label="Total Traffic (submits + polls / sec)", zorder=3)
+    ax2.set_ylabel("Requests / sec", fontweight="bold")
+    ax2.set_ylim(bottom=0)
+    ax2.legend(loc="upper left", fontsize=8.5, framealpha=0.92)
+    ax2.set_title("2. Overall Cluster Traffic Levels (Submits/s + Polls/s) vs. Time", loc="left", fontsize=11, fontweight="bold")
+
+    # Panel 3: Job Execution E2E Latency (Submit -> Done) — p50 & p99 + Cluster Queue Depth (q)
+    ax3 = axes[2]
+    decorate_waves_and_scaling(ax3, annotate_labels=False)
+    e1 = ax3.plot(e2e_t, e2e_p50, color="#0284c7", linewidth=2.0, label="Job E2E p50 (ms)", zorder=3)
+    e2 = ax3.plot(e2e_t, e2e_p99, color="#dc2626", linewidth=1.8, linestyle="--", label="Job E2E p99 (ms)", zorder=3)
+    ax3.fill_between(e2e_t, e2e_p50, e2e_p99, color="#f87171", alpha=0.14, zorder=2)
+    ax3.set_ylabel("E2E Latency (ms)", color="#0369a1", fontweight="bold")
+    ax3.set_ylim(bottom=0)
+
+    q_y = [s[3] for s in node_count_samples]
+    ax3_r = ax3.twinx()
+    e3 = ax3_r.step(node_t, q_y, where="post", color="#f59e0b", linewidth=1.6, alpha=0.85, label="Cluster Queue Depth (q)", zorder=2)
+    ax3_r.fill_between(node_t, q_y, step="post", color="#f59e0b", alpha=0.10, zorder=1)
+    ax3_r.set_ylabel("Queued Jobs (q)", color="#b45309", fontweight="bold")
+    ax3_r.set_ylim(bottom=0)
+
+    e_lines = e1 + e2 + e3
+    ax3.legend(e_lines, [l.get_label() for l in e_lines], loc="upper left", fontsize=8.5, framealpha=0.92)
+    ax3.set_title("3. Job Execution End-to-End Latency (Submit -> Done) & Cluster Queue Depth (q) vs. Time", loc="left", fontsize=11, fontweight="bold")
+
+    # Panel 4: Job Submission Latency (POST /v1/jobs) — p50 & p99
+    ax4 = axes[3]
+    decorate_waves_and_scaling(ax4, annotate_labels=False)
+    ax4.plot(sub_t, sub_p50, color="#0d9488", linewidth=2.0, label="Submit p50 (ms)", zorder=3)
+    ax4.plot(sub_t, sub_p99, color="#ea580c", linewidth=1.8, linestyle="--", label="Submit p99 (ms)", zorder=3)
+    ax4.fill_between(sub_t, sub_p50, sub_p99, color="#fb923c", alpha=0.14, zorder=2)
+    ax4.set_ylabel("Submit Latency (ms)", fontweight="bold")
+    ax4.set_ylim(bottom=0)
+    ax4.legend(loc="upper left", fontsize=8.5, framealpha=0.92)
+    ax4.set_title("4. Job Submission RPC Latency (POST /v1/jobs) — p50 & p99 vs. Time", loc="left", fontsize=11, fontweight="bold")
+
+    # Panel 5: Job Polling Latency (GET /v1/jobs/{id}) — p50 & p99
+    ax5 = axes[4]
+    decorate_waves_and_scaling(ax5, annotate_labels=False)
+    ax5.plot(pol_t, pol_p50, color="#7c3aed", linewidth=2.0, label="Poll p50 (ms)", zorder=3)
+    ax5.plot(pol_t, pol_p99, color="#db2777", linewidth=1.8, linestyle="--", label="Poll p99 (ms)", zorder=3)
+    ax5.fill_between(pol_t, pol_p50, pol_p99, color="#f472b6", alpha=0.14, zorder=2)
+    ax5.set_ylabel("Poll Latency (ms)", color="#6d28d9", fontweight="bold")
+    ax5.set_xlabel("Elapsed Time (seconds)", fontweight="bold")
+    ax5.set_ylim(bottom=0)
+    ax5.legend(loc="upper left", fontsize=8.5, framealpha=0.92)
+    ax5.set_title("5. Job Polling RPC Latency (GET /v1/jobs/{id}) — p50 & p99 vs. Time", loc="left", fontsize=11, fontweight="bold")
+
+    plt.tight_layout(rect=[0, 0, 1, 0.975])
+    plt.savefig(out_png_path, dpi=150)
+    plt.close(fig)
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Multi-Wave Autoscaler, Orphan Handoff & L1/L2 Cache-Miss Benchmark"
@@ -493,6 +710,10 @@ def main():
     parser.add_argument("--cluster-port", type=int, default=7100, help="HAProxy frontend port (default: 7100)")
     parser.add_argument("--peak-clients", type=int, default=24, help="Peak genuine clients in spike waves (default: 24)")
     parser.add_argument("--hf-pollers", type=int, default=6, help="High-frequency poller clients in spike waves (default: 6)")
+    parser.add_argument("--genuine-poll-ms", type=float, default=110.0, help="Genuine client poll interval in ms (default: 110)")
+    parser.add_argument("--hf-poll-ms", type=float, default=25.0, help="High-frequency poller interval in ms (default: 25)")
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed for workload mix (default: 42)")
+    parser.add_argument("--exclude-sleep", action="store_true", help="Exclude 350ms io_sleep_work for pure-CPU runs")
     parser.add_argument("--wave-scale", type=float, default=1.0, help="Multiplier for wave durations (default: 1.0)")
     parser.add_argument("--no-manage-autoscaler", action="store_true", help="Attach to already-running cluster & autoscaler")
     args = parser.parse_args()
@@ -545,8 +766,8 @@ def main():
             def read_autoscaler():
                 for line in autoscaler_proc.stdout:
                     line = line.rstrip("\n")
-                    elapsed = time.time() - bench_t0
-                    if any(tag in line for tag in ("[BOOT]", "[READY]", "[DRAIN]", "[RESCUE]", "[STOPPED]", "SCALE UP", "SCALE DOWN")):
+                    elapsed = metrics.elapsed()
+                    if any(tag in line for tag in ("[BOOT]", "[READY]", "[DRAIN]", "[RESCUE]", "[STOPPED]", "SCALE UP", "SCALE DOWN", "SPIKE RESCUE")):
                         metrics.record_scaling_event(elapsed, line)
                         print(f"  [scaler +{elapsed:5.1f}s] {line}")
                     if "Cluster ready with" in line:
@@ -557,31 +778,39 @@ def main():
             if not ready.wait(timeout=45.0):
                 raise RuntimeError("Rust autoscaler failed to boot cluster within 45s")
 
+        # Start traffic clock at t=0.0s right after cluster boot finishes
+        metrics.reset_t0()
+
         # Background monitor tracking active/draining brokers every 0.5s
         def cluster_monitor():
             while not stop_monitor.is_set():
                 nodes, draining, q, run = poll_cluster_health()
                 cluster_draining_flag[0] = len(draining) > 0
-                node_count_samples.append((round(time.time() - bench_t0, 1), nodes, len(draining), q, run))
+                node_count_samples.append((round(metrics.elapsed(), 1), nodes, len(draining), q, run))
                 time.sleep(0.5)
 
         threading.Thread(target=cluster_monitor, daemon=True).start()
 
-        # Define realistic wave profile:
-        #   Wave 1: Light warm-up (1 node steady)
-        #   Wave 2: Heavy spike (triggers parallel jump 1 -> 4/5) + high-freq pollers
-        #   Wave 3: Trough / scale-down drain (triggers parallel drain + persistent-socket orphan handoff!)
-        #   Wave 4: Second burst (triggers mid-drain rescue or fast re-scale + L1 cache misses on reconnect!)
-        #   Wave 5: Idle cooldown (drains cleanly back to 1 node)
+        # Progressive increasing load waves + scale-down trough + peak surge + cooldown:
+        #   W1: Warm-Up (Low: 3 genuine + 1 HF)
+        #   W2: Ramp 1 (Medium: 8 genuine + 2 HF)
+        #   W3: Ramp 2 (Heavy: 16 genuine + 4 HF)
+        #   W4: Trough / Drain (Low: 2 genuine + 1 HF -> triggers scale-down)
+        #   W5: Peak Surge (Max: peak_clients + hf_pollers -> triggers full parallel jump)
+        #   W6: Idle Cooldown (0 clients -> drains cleanly back to 1)
         s = args.wave_scale
+        w2_g = max(4, args.peak_clients // 3)
+        w3_g = max(8, (args.peak_clients * 2) // 3)
         waves = [
             ("Warm-up (Low Load)", int(8 * s), 3, 1, False, False),
-            ("Wave 1 Spike (Parallel Jump Scale-Up)", int(16 * s), args.peak_clients, args.hf_pollers, True, False),
-            ("Trough / Drain (Persistent Sockets + Orphan Handoff)", int(14 * s), 3, 1, False, True),
-            ("Wave 2 Spike (Mid-Drain Rescue / Reconnect L1 Misses)", int(14 * s), args.peak_clients, args.hf_pollers, True, False),
-            ("Idle Cooldown (Scale-Down to Min Nodes)", int(14 * s), 0, 0, False, False),
+            ("Ramp 1 (Medium Load)", int(12 * s), w2_g, max(1, args.hf_pollers // 3), True, False),
+            ("Ramp 2 (Heavy Load)", int(14 * s), w3_g, max(2, (args.hf_pollers * 2) // 3), True, False),
+            ("Trough / Scale-Down Drain", int(14 * s), 2, 1, False, True),
+            ("Peak Surge (Max Load)", int(16 * s), args.peak_clients, args.hf_pollers, True, False),
+            ("Idle Cooldown (Scale-Down to 1)", int(14 * s), 0, 0, False, False),
         ]
 
+        workload_choices = [w for w in WORKLOAD_NAMES if not (args.exclude_sleep and w == "io_sleep_work")]
         client_pool = []
         for i, (wname, dur, g_cnt, hf_cnt, stagger, prefer_newest) in enumerate(waves, start=1):
             run_wave(
@@ -589,6 +818,10 @@ def main():
                 args.cluster_port, metrics, client_pool, cluster_draining_flag,
                 stagger_new_clients=stagger,
                 prefer_newest_clients=prefer_newest,
+                genuine_poll_s=args.genuine_poll_ms / 1000.0,
+                hf_poll_s=args.hf_poll_ms / 1000.0,
+                workload_choices=workload_choices,
+                seed=args.seed,
             )
 
         for c in client_pool:
@@ -604,19 +837,20 @@ def main():
         l1_hit_p50 = percentile(metrics.l1_hit_poll_ms, 50)
         l1_hit_p95 = percentile(metrics.l1_hit_poll_ms, 95)
 
-        l1_miss_avg = statistics.mean(metrics.l1_miss_reconnect_ms) if metrics.l1_miss_reconnect_ms else 0.0
-        l1_miss_p50 = percentile(metrics.l1_miss_reconnect_ms, 50)
-        l1_miss_p95 = percentile(metrics.l1_miss_reconnect_ms, 95)
+        l1_sub_avg = statistics.mean(metrics.l1_hit_submit_ms) if metrics.l1_hit_submit_ms else 0.0
+        l1_sub_p50 = percentile(metrics.l1_hit_submit_ms, 50)
+        l1_sub_p95 = percentile(metrics.l1_hit_submit_ms, 95)
 
-        post_miss_avg = statistics.mean(metrics.post_miss_l1_hit_ms) if metrics.post_miss_l1_hit_ms else 0.0
-        post_miss_p50 = percentile(metrics.post_miss_l1_hit_ms, 50)
+        l2_miss_avg = statistics.mean(metrics.l2_miss_rpc_ms) if metrics.l2_miss_rpc_ms else 0.0
+        l2_miss_p50 = percentile(metrics.l2_miss_rpc_ms, 50)
+        l2_miss_p95 = percentile(metrics.l2_miss_rpc_ms, 95)
 
         hf_avg = statistics.mean(metrics.high_freq_poll_ms) if metrics.high_freq_poll_ms else 0.0
         hf_p50 = percentile(metrics.high_freq_poll_ms, 50)
         hf_p95 = percentile(metrics.high_freq_poll_ms, 95)
 
-        miss_penalty_avg = max(0.0, l1_miss_avg - l1_hit_avg) if metrics.l1_miss_reconnect_ms else 0.0
-        miss_penalty_p50 = max(0.0, l1_miss_p50 - l1_hit_p50) if metrics.l1_miss_reconnect_ms else 0.0
+        miss_penalty_avg = max(0.0, l2_miss_avg - l1_hit_avg) if metrics.l2_miss_rpc_ms else 0.0
+        miss_penalty_p50 = max(0.0, l2_miss_p50 - l1_hit_p50) if metrics.l2_miss_rpc_ms else 0.0
 
         total_jobs = metrics.jobs_done + metrics.jobs_failed + metrics.jobs_timed_out
         success_pct = (metrics.jobs_done / max(total_jobs, 1)) * 100.0
@@ -635,16 +869,16 @@ def main():
         print(f"  Survived Broker Stop (Orphan):  {metrics.survived_broker_stop_orphan_jobs} completed / {metrics.lost_on_broker_stop_jobs} lost")
         print(f"  Stranded in Redis orphan_jobs:  {stranded_orphans if stranded_orphans is not None else 'N/A'} (0 = all adopted & executed)")
         print("-" * 88)
-        print("  L1 / L2 AUTH CACHE LATENCY BREAKDOWN (RPC Round-Trip Time)")
+        print("  L1 / L2 AUTH CACHE LATENCY BREAKDOWN (Ground-Truth X-Cache-Status Header)")
         print("-" * 88)
         print(f"  {'Metric':<38} {'Count':>7} {'Avg':>9} {'p50':>9} {'p95':>9}")
         print(f"  {'-'*76}")
-        print(f"  {'Genuine POLL (Warm L1 Hit)':<38} {len(metrics.l1_hit_poll_ms):>7} {l1_hit_avg:>8.2f}ms {l1_hit_p50:>8.2f}ms {l1_hit_p95:>8.2f}ms")
-        print(f"  {'1st RPC After Reconnect (L1 Miss->L2)':<38} {len(metrics.l1_miss_reconnect_ms):>7} {l1_miss_avg:>8.2f}ms {l1_miss_p50:>8.2f}ms {l1_miss_p95:>8.2f}ms")
-        print(f"  {'2nd RPC After Reconnect (L1 Warmed)':<38} {len(metrics.post_miss_l1_hit_ms):>7} {post_miss_avg:>8.2f}ms {post_miss_p50:>8.2f}ms {percentile(metrics.post_miss_l1_hit_ms, 95):>8.2f}ms")
-        print(f"  {'High-Freq Poller (L1 + L2 Demotion)':<38} {len(metrics.high_freq_poll_ms):>7} {hf_avg:>8.2f}ms {hf_p50:>8.2f}ms {hf_p95:>8.2f}ms")
+        print(f"  {'Genuine POLL (X-Cache-Status: L1-HIT)':<38} {len(metrics.l1_hit_poll_ms):>7} {l1_hit_avg:>8.2f}ms {l1_hit_p50:>8.2f}ms {l1_hit_p95:>8.2f}ms")
+        print(f"  {'SUBMIT (X-Cache-Status: L1-HIT)':<38} {len(metrics.l1_hit_submit_ms):>7} {l1_sub_avg:>8.2f}ms {l1_sub_p50:>8.2f}ms {l1_sub_p95:>8.2f}ms")
+        print(f"  {'Cross-Node L1 Miss (L2-MISS -> Redis)':<38} {len(metrics.l2_miss_rpc_ms):>7} {l2_miss_avg:>8.2f}ms {l2_miss_p50:>8.2f}ms {l2_miss_p95:>8.2f}ms")
+        print(f"  {'High-Freq Poller (L1-HIT)':<38} {len(metrics.high_freq_poll_ms):>7} {hf_avg:>8.2f}ms {hf_p50:>8.2f}ms {hf_p95:>8.2f}ms")
         print(f"  {'-'*76}")
-        print(f"  Measured L1 Cache-Miss Penalty:        avg=+{miss_penalty_avg:.2f}ms | p50=+{miss_penalty_p50:.2f}ms")
+        print(f"  Measured L1 -> L2 Cache-Miss Penalty:  avg=+{miss_penalty_avg:.2f}ms | p50=+{miss_penalty_p50:.2f}ms")
         print("-" * 88)
         print("  PER-WAVE SUMMARY")
         print("-" * 88)
@@ -676,14 +910,15 @@ def main():
                 "stranded_orphans_in_redis": stranded_orphans,
             },
             "cache_latency_ms": {
+                "l1_hit_poll_count": len(metrics.l1_hit_poll_ms),
                 "l1_hit_avg": round(l1_hit_avg, 3),
                 "l1_hit_p50": round(l1_hit_p50, 3),
                 "l1_hit_p95": round(l1_hit_p95, 3),
-                "l1_miss_avg": round(l1_miss_avg, 3),
-                "l1_miss_p50": round(l1_miss_p50, 3),
-                "l1_miss_p95": round(l1_miss_p95, 3),
-                "post_miss_l1_hit_avg": round(post_miss_avg, 3),
-                "post_miss_l1_hit_p50": round(post_miss_p50, 3),
+                "l1_hit_submit_avg": round(l1_sub_avg, 3),
+                "l2_miss_count": len(metrics.l2_miss_rpc_ms),
+                "l2_miss_avg": round(l2_miss_avg, 3),
+                "l2_miss_p50": round(l2_miss_p50, 3),
+                "l2_miss_p95": round(l2_miss_p95, 3),
                 "high_freq_poll_avg": round(hf_avg, 3),
                 "high_freq_poll_p50": round(hf_p50, 3),
                 "high_freq_poll_p95": round(hf_p95, 3),
@@ -696,6 +931,10 @@ def main():
         with open(out_path, "w") as f:
             json.dump(report_data, f, indent=2)
         print(f"[✓] Saved wave benchmark report to: {out_path}")
+
+        plot_path = os.path.join(ROOT, "benchmarks", f"benchmark_waves_plot_{ts}.png")
+        if generate_plots(metrics, node_count_samples, plot_path):
+            print(f"[✓] Saved 5-panel time-series plot to: {plot_path}")
 
     finally:
         stop_monitor.set()

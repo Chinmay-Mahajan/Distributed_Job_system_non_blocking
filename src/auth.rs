@@ -463,8 +463,54 @@ impl AuthManager {
         Ok(self.register_async().await)
     }
 
+    /// Cluster-wide L7 HTTP registration guard keyed by client `IP:port`
+    /// (`X-Forwarded-For` + `X-Client-Port` from HAProxy, or direct `peer_addr`).
+    /// Uses atomic Redis `SET reg_conn:<ip:port> 1 NX EX <ttl_secs>` so a single
+    /// keep-alive connection cannot mint multiple keys even when requests hit different brokers,
+    /// while still allowing multiple clients behind the same institutional NAT IP (different ports).
+    pub async fn register_for_http_peer_async(
+        &self,
+        client_peer_id: &str,
+        ttl_secs: u64,
+    ) -> Result<String, String> {
+        if let Some(mut conn) = self.get_async_conn().await {
+            let redis_key = format!("reg_conn:{}", client_peer_id);
+            let claimed: redis::RedisResult<Option<String>> = redis::cmd("SET")
+                .arg(&redis_key)
+                .arg("1")
+                .arg("NX")
+                .arg("EX")
+                .arg(ttl_secs)
+                .query_async(&mut conn)
+                .await;
+            match claimed {
+                Ok(Some(_)) => return Ok(self.register_async().await),
+                Ok(None) => {
+                    return Err(format!(
+                        "Already registered: connection '{}' has already been issued a secret_key",
+                        client_peer_id
+                    ));
+                }
+                Err(_) => {
+                    // Fall through to local in-memory guard if Redis transiently errors
+                }
+            }
+        }
+        self.register_for_client_async(client_peer_id).await
+    }
+
     /// Asynchronously verifies `secret_key` for `SUBMIT` requests (L1 -> L2 read-through).
     pub async fn verify_submit_async(&self, secret_key: &str) -> Result<String, String> {
+        self.verify_submit_with_cache_async(secret_key)
+            .await
+            .map(|(h, _)| h)
+    }
+
+    /// Same as `verify_submit_async`, additionally returning `true` on L1 cache hit or `false` on L2 Redis fallback.
+    pub async fn verify_submit_with_cache_async(
+        &self,
+        secret_key: &str,
+    ) -> Result<(String, bool), String> {
         let trimmed = secret_key.trim();
         if trimmed.is_empty() {
             return Err("Missing secret_key: register first via REGISTER command".to_string());
@@ -478,7 +524,7 @@ impl AuthManager {
             if let Some(session) = shard.get_mut(&key_hash) {
                 if session.last_active.elapsed() <= self.l1_ttl {
                     session.last_active = Instant::now();
-                    return Ok(key_hash);
+                    return Ok((key_hash, true));
                 } else {
                     shard.remove(&key_hash);
                 }
@@ -496,11 +542,21 @@ impl AuthManager {
             self.insert_l1(key_hash.clone(), 0);
         }
 
-        Ok(key_hash)
+        Ok((key_hash, false))
     }
 
     /// Asynchronously verifies `secret_key` and enforces per-user poll rate limits for `POLL` and `STATUS`.
     pub async fn verify_poll_async(&self, secret_key: &str) -> Result<String, String> {
+        self.verify_poll_with_cache_async(secret_key)
+            .await
+            .map(|(h, _)| h)
+    }
+
+    /// Same as `verify_poll_async`, additionally returning `true` on L1 cache hit or `false` on L2 Redis fallback.
+    pub async fn verify_poll_with_cache_async(
+        &self,
+        secret_key: &str,
+    ) -> Result<(String, bool), String> {
         let trimmed = secret_key.trim();
         if trimmed.is_empty() {
             return Err("Missing secret_key: register first via REGISTER command".to_string());
@@ -538,7 +594,7 @@ impl AuthManager {
                             ));
                         }
                     } else {
-                        return Ok(key_hash);
+                        return Ok((key_hash, true));
                     }
                 } else {
                     shard.remove(&key_hash);
@@ -565,7 +621,7 @@ impl AuthManager {
             self.insert_l1(key_hash.clone(), 1);
         }
 
-        Ok(key_hash)
+        Ok((key_hash, false))
     }
 
     async fn l2_store_async(&self, key_hash: &str) {

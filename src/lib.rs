@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod config;
+pub mod http_ingress;
 pub mod metrics;
 pub mod model;
 pub mod protocol;

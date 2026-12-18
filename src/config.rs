@@ -49,6 +49,7 @@ pub struct Config {
     pub enable_redis_store: bool,
     pub redis_store_url: String,
     pub metrics_port: Option<u16>,
+    pub enable_http: bool,
 }
 
 impl Default for Config {
@@ -91,6 +92,7 @@ impl Default for Config {
             enable_redis_store: false,
             redis_store_url: "redis://127.0.0.1:6379/2".to_string(),
             metrics_port: None,
+            enable_http: false,
         }
     }
 }
@@ -185,6 +187,11 @@ impl Config {
         }
         if let Ok(Ok(port)) = std::env::var("DISTJOB_METRICS_PORT").map(|p| p.parse::<u16>()) {
             config.metrics_port = Some(port);
+        }
+        if let Ok(val) = std::env::var("DISTJOB_HTTP") {
+            if matches!(val.to_lowercase().as_str(), "true" | "1" | "yes") {
+                config.enable_http = true;
+            }
         }
         if let Ok(Ok(val)) = std::env::var("DISTJOB_L1_CAP").map(|v| v.parse::<usize>()) {
             config.l1_max_capacity = val;
